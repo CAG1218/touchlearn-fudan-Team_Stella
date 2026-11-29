@@ -1670,8 +1670,8 @@
     return `
       ${previewBlock}
       <div class="field-grid">
-        ${field("英文标题（板面）", `<input class="input" data-field="scene_title" type="text" maxlength="32" value="${escapeHtml(scene.title || "")}">`)}
-        ${field("中文标题（讲解）", `<input class="input" data-field="scene_title_zh" type="text" maxlength="40" value="${escapeHtml(scene.title_zh || "")}">`)}
+        ${field("英文标题（网页与文件名）", `<input class="input" data-field="scene_title" type="text" maxlength="32" value="${escapeHtml(scene.title || "")}">`)}
+        ${field("中文标题（板面与讲解）", `<input class="input" data-field="scene_title_zh" type="text" maxlength="40" value="${escapeHtml(scene.title_zh || "")}">`)}
       </div>
       ${rows ? `
         <div class="table-scroll">
@@ -1682,7 +1682,7 @@
         </div>
       ` : ""}
       ${warnings.length ? `<div class="callout warn"><strong>排版提示</strong><ul>${warnings.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul></div>` : ""}
-      <p class="hint-line">图块按阅读顺序自动编号；完整英文标签只在空间允许时出现。位置和连接关系可触摸，绝对尺寸以打印设置为准。</p>
+      <p class="hint-line">图块按阅读顺序自动编号；板面只凸起中文盲文和阿拉伯数字编号，英文标签仅用于网页与文件。位置和连接关系可触摸，绝对尺寸以打印设置为准。</p>
     `;
   }
 

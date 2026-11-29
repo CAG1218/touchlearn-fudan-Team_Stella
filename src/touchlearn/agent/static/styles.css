@@ -772,6 +772,51 @@ a { color: var(--brand); }
 
 .input[readonly].is-derived:focus { box-shadow: none; border-color: var(--line); }
 
+/* Free-text body used by the braille document card.  It must stay tall
+   enough to edit a worksheet without turning the card into a scroll trap. */
+.textarea {
+  width: 100%;
+  min-height: 176px;
+  max-height: 460px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.7;
+  resize: vertical;
+  outline: none;
+}
+
+.textarea:focus {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px var(--brand-soft);
+}
+
+.document-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 2px;
+}
+
+.inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.inline-field .select {
+  width: auto;
+  min-width: 96px;
+  height: 32px;
+}
+
 .readonly-value {
   padding: 7px 0;
   color: var(--ink-2);

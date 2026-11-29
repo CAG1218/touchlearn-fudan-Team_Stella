@@ -7,7 +7,7 @@
   const MAX_FILE = 30 * 1024 * 1024;
   const MAX_TOTAL = 80 * 1024 * 1024;
   const MAX_FILES = 12;
-  const ACCEPT = ".png,.jpg,.jpeg,.webp,.bmp,.pdf,.stl,.obj,.json,.txt";
+  const ACCEPT = ".png,.jpg,.jpeg,.webp,.bmp,.pdf,.docx,.stl,.obj,.json,.txt,.md";
   const ALLOWED = new Set(ACCEPT.split(","));
 
   const SUBJECT_LABEL = {
@@ -16,12 +16,14 @@
     robot: "机械臂",
     mesh: "三维文件",
     scene: "触觉场景",
+    document: "盲文文档",
     model3d: "触觉 3D 模型",
     reconstruct: "照片级 3D 重建",
     unsupported: "暂不支持",
   };
   const MODE_LABEL = {
     tactile_plate: "触觉教材板（A5–A3）",
+    tactile_document: "盲文文档板（逐页）",
     volumetric_model: "三维立体模型",
     silhouette_relief: "轮廓浮雕",
     model3d: "触觉 3D 模型",
@@ -1410,6 +1412,14 @@
       }
       return "我把需求整理成了一张触觉场景草稿（A5 起，按复杂度自动放大到 A4/A3）。请核对图块顺序、标签和连接关系。";
     }
+    if (draft.subject === "document") {
+      const fields = draft.fields || {};
+      const stats = fields.document_stats || {};
+      if (!draft.ready) {
+        return "我读到的是要打印的正文，但这次没能排出可靠版面。请直接粘贴文字，或上传含文字的 PDF / DOCX / TXT，我会按中文盲文逐方转写。";
+      }
+      return `我把正文排成了 ${stats.paper || "A4"} 盲文文档，共 ${Number(stats.pages || 0)} 页，每行 ${Number(stats.cells_per_line || 0)} 方、行距 ${fmtNumber(stats.line_pitch_mm, 1)} mm。正文可以在这里直接修改；盲文由确定性编码器逐字转写，点径和间距不随文字缩放。`;
+    }
     if (draft.subject === "reconstruct") {
       const fields = draft.fields || {};
       const status = fields.reconstruction || {};
@@ -1686,6 +1696,175 @@
     `;
   }
 
+  const DOCUMENT_BLOCK_LABEL = {
+    heading: "小标题",
+    paragraph: "段落",
+    question: "题目",
+    option: "选项",
+    note: "注释",
+    blank: "空行",
+    page_break: "分页",
+  };
+
+  function renderDocumentLines(page) {
+    const lines = page && Array.isArray(page.lines) ? page.lines : [];
+    if (!lines.length) {
+      return '<p class="hint-line">这一页没有正文行，排版可能出错了，请检查正文内容。</p>';
+    }
+    const shown = lines.slice(0, 60);
+    const rows = shown.map((line, index) => `
+      <tr>
+        <td class="mono">${index + 1}</td>
+        <td>${escapeHtml(DOCUMENT_BLOCK_LABEL[line.kind] || line.kind || "")}</td>
+        <td class="mono">${Number(line.indent || 0)}</td>
+        <td class="mono">${escapeHtml(line.text || "（空行）")}</td>
+      </tr>
+    `).join("");
+    const more = lines.length > shown.length
+      ? `<p class="hint-line">只列出前 ${shown.length} 行；完整内容在生成后的 braille_map.md 里逐行给出。</p>`
+      : "";
+    return `
+      <div class="table-scroll">
+        <table class="data">
+          <thead><tr><th>行</th><th>类型</th><th>缩进 / 方</th><th>盲文源文本</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+      ${more}
+    `;
+  }
+
+  function renderDocumentPages(pageCount, current) {
+    const total = Math.max(1, Number(pageCount) || 1);
+    const active = Math.min(Math.max(1, Number(current) || 1), total);
+    if (total <= 1) return "";
+    const options = [];
+    for (let index = 1; index <= total; index += 1) {
+      options.push(`<option value="${index - 1}" ${index === active ? "selected" : ""}>第 ${index} 页</option>`);
+    }
+    return options.join("");
+  }
+
+  function renderDocumentNotes(warnings, cleaning) {
+    const substitutions = cleaning && cleaning.substitutions && typeof cleaning.substitutions === "object" ? cleaning.substitutions : {};
+    const dropped = cleaning && cleaning.dropped && typeof cleaning.dropped === "object" ? cleaning.dropped : {};
+    const substitutionItems = Object.keys(substitutions).slice(0, 8);
+    const droppedItems = Object.keys(dropped);
+    const warningNote = warnings.length
+      ? `<div class="callout warn"><strong>排版提示（${warnings.length}）</strong><ul>${warnings.slice(0, 8).map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>${warnings.length > 8 ? '<p class="hint-line">其余提示见生成后的 README 与合规报告。</p>' : ""}</div>`
+      : "";
+    const substitutionNote = substitutionItems.length
+      ? `<div class="callout warn"><strong>已按盲文表确定性改写（${substitutionItems.length} 类）</strong><ul>${
+        substitutionItems.map((key) => `<li>“${escapeHtml(key)}” 出现 ${Number(substitutions[key] || 0)} 次</li>`).join("")
+      }</ul>${Object.keys(substitutions).length > substitutionItems.length ? '<p class="hint-line">其余改写项见生成后的 README 与 braille_map.md。</p>' : ""}</div>`
+      : "";
+    const droppedNote = droppedItems.length
+      ? `<div class="callout warn"><strong>已移除不在盲文表内的字符</strong><ul>${
+        droppedItems.slice(0, 8).map((key) => `<li>“${escapeHtml(key)}” × ${Number(dropped[key] || 0)}</li>`).join("")
+      }</ul><p class="hint-line">这些字符不会出现在板上；如果必须保留，请先改成可转写的表述。</p></div>`
+      : "";
+    return warningNote + substitutionNote + droppedNote;
+  }
+
+  function documentFigureTemplates() {
+    return (state.templates || []).filter((entry) => entry && (entry.circuit || entry.scene));
+  }
+
+  function renderFigureTemplateOptions() {
+    const items = documentFigureTemplates();
+    if (!items.length) return '<option value="">模板尚未加载</option>';
+    return ['<option value="">选择内置图形…</option>'].concat(items.map((entry) => (
+      `<option value="${escapeHtml(entry.id)}">${escapeHtml(entry.label)}${entry.editor === "circuit" ? " · 电路" : ""}</option>`
+    ))).join("");
+  }
+
+  function documentFigureJson(fields) {
+    const figures = fields && Array.isArray(fields.figures) ? fields.figures : [];
+    return figures.length ? JSON.stringify(figures, null, 2) : "";
+  }
+
+  function figureMarkerCount(text) {
+    const matches = String(text || "").match(/^[ \t]*[\[【]{1,2}[ \t]*图[ \t]*\d{0,2}[ \t]*[\]】]{1,2}[ \t]*$/gm);
+    return matches ? matches.length : 0;
+  }
+
+  function renderDocumentFigureStatus(summary, markerCount) {
+    const list = Array.isArray(summary) ? summary : [];
+    const pills = list.length
+      ? list.map((item) => `<span class="pill">第 ${Number(item.page || 0)} 页 · ${escapeHtml(item.caption || item.figure_id || "图形")} · 高 ${fmtNumber(item.height_mm, 1)} mm · ${Number(item.blocks || 0)} 个图块</span>`).join("")
+      : '<span class="pill">还没有图形</span>';
+    let mismatch = "";
+    if (markerCount !== undefined) {
+      if (list.length > markerCount) {
+        mismatch = `<p class="hint-line">正文有 ${markerCount} 处“图”标记，图形 ${list.length} 张；多出的图形按顺序追加到文末。</p>`;
+      } else if (markerCount > list.length) {
+        mismatch = `<p class="hint-line">正文有 ${markerCount} 处“图”标记，只有 ${list.length} 张图形；没有对应图形的标记会被跳过。</p>`;
+      }
+    }
+    return `<div class="draft-summary">${pills}</div>${mismatch}`;
+  }
+
+  function renderDocumentFields(draft) {
+    const fields = draft.fields || {};
+    const stats = fields.document_stats || {};
+    const cleaning = fields.document_cleaning || {};
+    const warnings = Array.isArray(fields.document_warnings) ? fields.document_warnings : [];
+    const text = typeof fields.document_text === "string" ? fields.document_text : "";
+    if (!fields.document || !text) {
+      return `
+        <div class="callout bad"><strong>还没有可排版的正文。</strong> 请粘贴文字，或上传含文字的 PDF / DOCX / TXT；扫描版 PDF 需要先做 OCR，否则没有可提取的文字。</div>
+        <p class="hint-line">盲文文档按行排版：每方是一个声母、韵母或声调符号。点径、行距和方距是固定物理尺寸，不会因为文字多就被压缩。</p>
+      `;
+    }
+    const pages = Number(stats.pages || 1);
+    const firstPage = Array.isArray(fields.document_pages) ? fields.document_pages[0] : null;
+    const figureSummary = Array.isArray(fields.document_figures) ? fields.document_figures : [];
+    return `
+      <div class="field-grid">
+        ${field("标题（每页页眉；只允许 24 字内）", `<input class="input" data-field="document_title" type="text" maxlength="24" value="${escapeHtml(fields.title || "")}">`)}
+        ${field("副标题", `<input class="input" data-field="document_subtitle" type="text" maxlength="32" value="${escapeHtml(fields.subtitle || "")}">`)}
+      </div>
+      <label class="field full"><span>正文（可直接修改，改完自动重新排版）</span>
+        <textarea class="textarea mono" data-field="document_text" rows="12" spellcheck="false">${escapeHtml(text)}</textarea>
+      </label>
+      <details class="mini" data-figure-panel ${figureSummary.length ? "open" : ""}>
+        <summary>触觉图形 · ${figureSummary.length} 张（题目里的电路、几何、结构、函数图）</summary>
+        <div class="mini-body">
+          <p class="hint-line">在正文里单独一行写 <code>[[图]]</code>，图形就排在那个位置；多个图形按标记顺序一一对应，多余的追加到文末。图形支持 <code>{"circuit": …}</code>、<code>{"scene": …}</code>、<code>{"roadmap": …}</code> 或 <code>{"template": "模板名"}</code>，可选 <code>text</code> 图注和 <code>height_mm</code> 高度（40–160 mm）。</p>
+          <div class="field-grid">
+            <label class="field"><span>内置图形模板</span>
+              <select class="select" data-field="figure_template">${renderFigureTemplateOptions()}</select>
+            </label>
+            <div class="field"><span>操作</span>
+              <button class="btn" type="button" data-figure-add>添加这张图</button>
+            </div>
+          </div>
+          ${field("图形列表（JSON 数组或单个对象；留空表示不插图）", `<textarea class="textarea mono" data-field="document_figures" rows="6" spellcheck="false" placeholder='[{"template": "circuit-lamp", "text": "照明电路"}]'>${escapeHtml(documentFigureJson(fields))}</textarea>`, true)}
+          <div data-figure-status>${renderDocumentFigureStatus(figureSummary, figureMarkerCount(text))}</div>
+        </div>
+      </details>
+      <div class="draft-summary" data-document-stats>
+        <span class="pill">纸张 · ${escapeHtml(stats.paper || "自动")}</span>
+        <span class="pill">${pages} 页</span>
+        <span class="pill">每行 ${Number(stats.cells_per_line || 0)} 方</span>
+        <span class="pill">行距 ${fmtNumber(stats.line_pitch_mm, 1)} mm</span>
+        <span class="pill">方距 ${fmtNumber(stats.cell_pitch_mm, 1)} mm</span>
+      </div>
+      <div class="document-toolbar">
+        <label class="inline-field"><span>预览页</span>
+          <select class="select" data-field="document_page" ${pages <= 1 ? "disabled" : ""}>${renderDocumentPages(pages, 1)}</select>
+        </label>
+        <span class="window-status" data-document-status>第 1 / ${pages} 页 · ${Number((firstPage && firstPage.line_count) || 0)} 行</span>
+      </div>
+      <div class="scene-preview-frame">
+        <div class="document-preview" data-document-preview>${typeof fields.document_svg === "string" ? fields.document_svg : ""}</div>
+      </div>
+      <div data-document-lines>${renderDocumentLines(firstPage)}</div>
+      <div data-document-notes>${renderDocumentNotes(warnings, cleaning)}</div>
+      <p class="hint-line">大模型只负责读取和整理文字；每一方盲文、每个点的坐标由确定性编码器计算。图形整块排入、不跨页，点径和线宽不随版面缩放。文字多时自动分页，不会压小行距；需要更大字面请换 A4 / A3，仍不够就按章节拆分文件。生成后每页是一个独立 STL。</p>
+    `;
+  }
+
   function renderMeshFields(draft) {
     const fields = draft.fields || {};
     const info = fields.mesh_info || {};
@@ -1886,6 +2065,7 @@
     if (draft.subject === "function") return renderFunctionFields(draft);
     if (draft.subject === "robot") return renderRobotFields(draft);
     if (draft.subject === "scene") return renderSceneFields(draft);
+    if (draft.subject === "document") return renderDocumentFields(draft);
     if (draft.subject === "mesh") return renderMeshFields(draft);
     if (draft.subject === "model3d") return renderModel3DFields(draft);
     if (draft.subject === "reconstruct") return renderReconstructFields(draft);
@@ -1928,7 +2108,9 @@
         ? `${summary.kind === "solar_system" ? `<span class="pill">${Number(summary.planet_count || 0)} 颗行星</span>` : summary.kind === "generative" ? `<span class="pill info">${escapeHtml(summary.model || "生成式三维")}</span>` : `<span class="pill">${Number(summary.part_count || 0)} 个部件</span>`}<span class="pill">${Number((draft.fields && draft.fields.braille && draft.fields.braille.labels || []).length)} 处盲文标注</span>`
         : draft.subject === "reconstruct"
           ? `<span class="pill">${Number(draft.fields && draft.fields.image_count || 0)} 张照片</span><span class="pill">${Number(draft.fields && draft.fields.height_mm || 120)} mm</span><span class="pill">${Number((draft.fields && draft.fields.braille && draft.fields.braille.labels || []).length)} 处底座标注</span>`
-          : "";
+          : draft.subject === "document" && draft.fields && draft.fields.document_stats
+            ? `<span class="pill">${Number(draft.fields.document_stats.pages || 0)} 页</span><span class="pill">每行 ${Number(draft.fields.document_stats.cells_per_line || 0)} 方</span><span class="pill">行距 ${fmtNumber(draft.fields.document_stats.line_pitch_mm, 1)} mm</span>${Number(draft.fields.document_stats.figures || 0) ? `<span class="pill info">图 ${Number(draft.fields.document_stats.figures)} 张</span>` : ""}`
+            : "";
     const generation = draft.fields && draft.fields.generation;
     const generationPill = generation && generation.provider
       ? `<span class="pill info">${escapeHtml(generation.provider)}${generation.model ? ` · ${escapeHtml(generation.model)}` : ""}</span>`
@@ -2023,6 +2205,7 @@
       });
     });
     if (draft.subject === "function") bindFunctionCard(card, draft);
+    if (draft.subject === "document") bindDocumentCard(card, draft);
     card.addEventListener("input", () => {
       updateModeFields(draft, card);
       updateBuildState(draft, card);
@@ -2291,6 +2474,233 @@
     });
   }
 
+  /* ------------------------------------------------------------------ */
+  /* Braille document preview                                            */
+  /* ------------------------------------------------------------------ */
+
+  function documentPreviewState(card) {
+    if (!card.__documentPreview) {
+      card.__documentPreview = { seq: 0, timer: null, pending: false, valid: true, message: "", page: 0, pages: 1 };
+    }
+    return card.__documentPreview;
+  }
+
+  function readDocumentFigures(card) {
+    const node = card.querySelector('[data-field="document_figures"]');
+    const raw = node ? node.value.trim() : "";
+    if (!raw) return { ok: true, figures: [] };
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      return { ok: false, figures: [], error: `图形 JSON 格式错误：${error.message}` };
+    }
+    if (parsed === null) return { ok: true, figures: [] };
+    if (Array.isArray(parsed)) {
+      const figures = parsed.filter((item) => item && typeof item === "object" && !Array.isArray(item));
+      if (figures.length !== parsed.length) {
+        return { ok: false, figures: [], error: "图形列表里每一项都必须是对象。" };
+      }
+      return { ok: true, figures };
+    }
+    if (typeof parsed === "object") return { ok: true, figures: [parsed] };
+    return { ok: false, figures: [], error: "图形 JSON 必须是一个对象或对象数组。" };
+  }
+
+  function documentPreviewInputs(card, draft) {
+    const read = (name) => {
+      const node = card.querySelector(`[data-field="${name}"]`);
+      return node ? node.value : "";
+    };
+    // The card has no paper picker: paper is chosen on the upload form and
+    // stored in the draft. Sending it here keeps the preview on the same sheet
+    // as the build; without it the preview would silently auto-select.
+    const fields = (draft && draft.fields) || {};
+    const figures = readDocumentFigures(card);
+    return {
+      document_text: read("document_text"),
+      title: read("document_title").trim(),
+      subtitle: read("document_subtitle").trim(),
+      paper: typeof fields.paper === "string" ? fields.paper : "",
+      figures: figures.ok ? figures.figures : [],
+    };
+  }
+
+  function setDocumentStatus(card, text, kind = "") {
+    const node = card.querySelector("[data-document-status]");
+    if (!node) return;
+    node.textContent = text;
+    node.classList.toggle("error", kind === "error");
+    node.classList.toggle("warn", kind === "warn");
+    node.classList.toggle("pending", kind === "pending");
+  }
+
+  function scheduleDocumentPreview(card, draft, delay = 500) {
+    const state = documentPreviewState(card);
+    // Bump the sequence immediately: a reply for older text must never
+    // repaint the preview or re-enable 生成 after the user kept typing.
+    clearTimeout(state.timer);
+    state.seq += 1;
+    const inputs = documentPreviewInputs(card, draft);
+    if (!inputs.document_text.trim()) {
+      state.pending = false;
+      state.valid = false;
+      state.message = "请填写要打印的正文。";
+      setDocumentStatus(card, "正文为空，先粘贴文字。", "error");
+      updateBuildState(draft, card);
+      return;
+    }
+    const figures = readDocumentFigures(card);
+    if (!figures.ok) {
+      // A malformed figure list must block the build instead of silently
+      // typesetting a body with its diagrams missing.
+      state.pending = false;
+      state.valid = false;
+      state.message = figures.error;
+      setDocumentStatus(card, figures.error, "error");
+      updateBuildState(draft, card);
+      return;
+    }
+    state.pending = true;
+    state.valid = false;
+    state.message = "";
+    setDocumentStatus(card, "正在按新文字重新排版…", "pending");
+    updateBuildState(draft, card);
+    state.timer = setTimeout(() => runDocumentPreview(card, draft), delay);
+  }
+
+  async function runDocumentPreview(card, draft) {
+    const state = documentPreviewState(card);
+    const seq = state.seq;
+    const inputs = documentPreviewInputs(card, draft);
+    try {
+      const result = await fetchJSON("/api/document-preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...inputs, page_index: state.page }),
+      });
+      if (seq !== state.seq) return;
+      state.pending = false;
+      state.valid = true;
+      state.message = "";
+      applyDocumentPreview(card, draft, result);
+    } catch (error) {
+      if (seq !== state.seq) return;
+      if (error instanceof AuthError) {
+        showLogin();
+        return;
+      }
+      state.pending = false;
+      state.valid = false;
+      state.message = error.message || "排版失败。";
+      setDocumentStatus(card, `无法排版：${state.message}`, "error");
+      updateBuildState(draft, card);
+    }
+  }
+
+  function applyDocumentPreview(card, draft, result) {
+    const state = documentPreviewState(card);
+    state.pages = Math.max(1, Number(result.pages || 1));
+    state.page = Math.min(Math.max(0, Number(result.page_index || 1) - 1), state.pages - 1);
+    const holder = card.querySelector("[data-document-preview]");
+    if (holder && typeof result.svg === "string") holder.innerHTML = result.svg;
+    const select = card.querySelector('[data-field="document_page"]');
+    if (select) {
+      // The server clamps page_index, so a shorter document after an edit
+      // cannot leave the selector pointing at a page that no longer exists.
+      select.innerHTML = renderDocumentPages(state.pages, state.page + 1);
+      select.disabled = state.pages <= 1;
+    }
+    const lines = card.querySelector("[data-document-lines]");
+    if (lines) lines.innerHTML = renderDocumentLines(result.page);
+    const figures = Array.isArray(result.figures) ? result.figures : [];
+    const figureHolder = card.querySelector("[data-figure-status]");
+    if (figureHolder) {
+      const textarea = card.querySelector('[data-field="document_text"]');
+      figureHolder.innerHTML = renderDocumentFigureStatus(
+        figures,
+        figureMarkerCount(textarea ? textarea.value : ""),
+      );
+    }
+    const figurePanel = card.querySelector("[data-figure-panel] > summary");
+    if (figurePanel) {
+      figurePanel.textContent = `触觉图形 · ${figures.length} 张（题目里的电路、几何、结构、函数图）`;
+    }
+    const notes = card.querySelector("[data-document-notes]");
+    if (notes) {
+      // Re-editing the text can add or remove substitutions and warnings; the
+      // panel must show the state of the text that is actually typeset.
+      notes.innerHTML = renderDocumentNotes(
+        Array.isArray(result.warnings) ? result.warnings : [],
+        result.cleaning || {},
+      );
+    }
+    const stats = result.stats || {};
+    const chips = card.querySelector("[data-document-stats]");
+    if (chips) {
+      chips.innerHTML = `
+        <span class="pill">纸张 · ${escapeHtml(result.paper || stats.paper || "自动")}</span>
+        <span class="pill">${Number(stats.pages || state.pages)} 页</span>
+        <span class="pill">每行 ${Number(stats.cells_per_line || 0)} 方</span>
+        <span class="pill">行距 ${fmtNumber(stats.line_pitch_mm, 1)} mm</span>
+        <span class="pill">方距 ${fmtNumber(stats.cell_pitch_mm, 1)} mm</span>
+      `;
+    }
+    setDocumentStatus(
+      card,
+      `第 ${state.page + 1} / ${state.pages} 页 · ${Number(stats.lines || 0)} 行${figures.length ? ` · 图 ${figures.length} 张` : ""}`,
+      "",
+    );
+    updateBuildState(draft, card);
+  }
+
+  function addTemplateFigure(card, draft) {
+    const select = card.querySelector('[data-field="figure_template"]');
+    const templateId = select ? select.value : "";
+    if (!templateId) {
+      toast("先选一个内置图形模板。", true);
+      return;
+    }
+    const entry = (state.templates || []).find((item) => item.id === templateId);
+    if (!entry) {
+      toast("这个模板已经不可用，请重新选择。", true);
+      return;
+    }
+    const current = readDocumentFigures(card);
+    if (!current.ok) {
+      toast(current.error, true);
+      return;
+    }
+    // A template reference keeps the JSON short; the server resolves it with
+    // the same deterministic scene compiler the editor uses.
+    const figures = [...current.figures, { template: templateId, text: entry.label }];
+    const textarea = card.querySelector('[data-field="document_figures"]');
+    if (textarea) textarea.value = JSON.stringify(figures, null, 2);
+    if (select) select.value = "";
+    scheduleDocumentPreview(card, draft, 0);
+  }
+
+  function bindDocumentCard(card, draft) {
+    const textarea = card.querySelector('[data-field="document_text"]');
+    if (textarea) textarea.addEventListener("input", () => scheduleDocumentPreview(card, draft));
+    ["document_title", "document_subtitle"].forEach((name) => {
+      const input = card.querySelector(`[data-field="${name}"]`);
+      if (input) input.addEventListener("input", () => scheduleDocumentPreview(card, draft));
+    });
+    const figureText = card.querySelector('[data-field="document_figures"]');
+    if (figureText) figureText.addEventListener("input", () => scheduleDocumentPreview(card, draft));
+    const addButton = card.querySelector("[data-figure-add]");
+    if (addButton) addButton.addEventListener("click", () => addTemplateFigure(card, draft));
+    const select = card.querySelector('[data-field="document_page"]');
+    if (select) {
+      select.addEventListener("change", () => {
+        const state = documentPreviewState(card);
+        state.page = Math.max(0, Number(select.value) || 0);
+        scheduleDocumentPreview(card, draft, 0);
+      });
+    }
+  }
+
   function updateModeFields(draft, card) {
     if (draft.subject !== "robot" && draft.subject !== "mesh") return;
     const select = card.querySelector('[data-field="output_mode"]');
@@ -2438,6 +2848,29 @@
           reason = "y 的上界必须大于下界。";
         }
       }
+    } else if (draft.subject === "document") {
+      const fields = draft.fields || {};
+      const textarea = card.querySelector('[data-field="document_text"]');
+      const preview = documentPreviewState(card);
+      if (!fields.document) {
+        ok = false;
+        reason = "还没有可排版的正文，请粘贴文字或上传含文字的 PDF / DOCX / TXT。";
+      } else if (!textarea || !textarea.value.trim()) {
+        ok = false;
+        reason = "正文不能为空。";
+      } else if (preview.pending) {
+        ok = false;
+        reason = "正在重新排版，请稍等。";
+      } else if (preview.valid === false) {
+        ok = false;
+        reason = preview.message || "排版失败，请检查正文。";
+      } else {
+        const figures = readDocumentFigures(card);
+        if (!figures.ok) {
+          ok = false;
+          reason = figures.error;
+        }
+      }
     } else if (draft.subject === "mesh") {
       const fields = draft.fields || {};
       const error = fields.mesh_info && fields.mesh_info.error;
@@ -2567,6 +3000,24 @@
         }
       }
       outputMode = "tactile_plate";
+    } else if (draft.subject === "document") {
+      const textarea = card.querySelector('[data-field="document_text"]');
+      const text = textarea ? textarea.value.replace(/\r\n/g, "\n").trim() : "";
+      if (!text) throw new Error("正文不能为空。");
+      const preview = documentPreviewState(card);
+      if (preview.pending) throw new Error("排版还在计算，请稍等。");
+      if (preview.valid === false) throw new Error(preview.message || "请先修正正文。");
+      const figures = readDocumentFigures(card);
+      if (!figures.ok) throw new Error(figures.error);
+      const titleInput = card.querySelector('[data-field="document_title"]');
+      const subtitleInput = card.querySelector('[data-field="document_subtitle"]');
+      fields.document_text = text;
+      fields.figures = figures.figures;
+      // An empty title is intentional: the server then promotes the first
+      // short line, exactly like the preview does.
+      fields.title = titleInput ? titleInput.value.trim() : "";
+      fields.subtitle = subtitleInput ? subtitleInput.value.trim() : "";
+      outputMode = "tactile_plate";
     } else if (draft.subject === "robot") {
       const mode = card.querySelector('[data-field="output_mode"]').value;
       if (!mode) throw new Error("请选择输出形态。");
@@ -2686,6 +3137,7 @@
     if (subject === "function") return "函数图像 · 触觉教材板";
     if (subject === "robot") return mode === "volumetric_model" ? "机械臂 · 三维立体模型" : "机械臂 · 浮雕触觉板";
     if (subject === "scene") return "触觉场景 · 触觉教材板";
+    if (subject === "document") return "盲文文档 · 逐页触觉板";
     if (subject === "mesh") return mode === "silhouette_relief" ? "三维文件 · 轮廓浮雕" : "三维文件 · 缩放立体模型";
     if (subject === "model3d") return "触觉 3D 模型";
     if (subject === "reconstruct") return "照片级 3D 重建";
@@ -2900,6 +3352,8 @@
     let hint = "立体模型：预览为等轴测投影；切片时请检查支撑与摆放方向。预览与 STL 来自同一份几何。";
     if (mode === "tactile_plate") {
       hint = "触觉教材板（A5 起，按内容自动放大到 A4/A3）：浮雕面朝上、底座贴床，勿开启顶面熨烫。预览 SVG 与 STL 来自同一份几何，不是另画的示意图。";
+    } else if (mode === "tactile_document") {
+      hint = "盲文文档板：每页一个独立 STL，行距 12 mm、方距 6.9 mm 固定不变。浮雕面朝上、底座贴床，勿开启顶面熨烫；打印后按 braille_map.md 逐方读校。";
     } else if (mode === "model3d") {
       const artifacts = (ui.details && ui.details.manifest && ui.details.manifest.artifacts) || [];
       const generated = artifacts.some((item) => item && item.name === "model_view.html");
@@ -2929,15 +3383,47 @@
         </div>
         <p class="hint-line">配套触觉板用二维图块表达整体方位、轨道顺序和名称索引；先摸板建立方位，再摸 3D 模型。</p>`
       : "";
+    let documentPages = "";
+    if (mode === "tactile_document") {
+      const pages = artifacts
+        .map((item) => {
+          const match = item && /^model(?:-p(\d+))?\.stl$/i.exec(item.name || "");
+          if (!match) return null;
+          return { page: match[1] ? Number(match[1]) : 1, model: item.name };
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.page - b.page);
+      const mapAll = artifacts.some((item) => item && item.name === "braille_map_all.md");
+      if (pages.length) {
+        documentPages = `
+          <div class="table-scroll">
+            <table class="data">
+              <thead><tr><th>页</th><th>STL</th><th>板面预览</th><th>逐方对照</th></tr></thead>
+              <tbody>${pages.map((entry) => {
+                const suffix = entry.page === 1 ? "" : `-p${entry.page}`;
+                return `<tr>
+                  <td class="mono">${entry.page}</td>
+                  <td><a href="${base}/${entry.model}?download=1" download="touchlearn-${ui.jobId}-${entry.model}">${icon("download")}${escapeHtml(entry.model)}</a></td>
+                  <td><a href="${base}/preview${suffix}.svg" target="_blank" rel="noopener">打开 SVG</a></td>
+                  <td><a href="${base}/braille_map${suffix}.md" target="_blank" rel="noopener">对照表</a></td>
+                </tr>`;
+              }).join("")}</tbody>
+            </table>
+          </div>
+          <p class="hint-line">每页是一个独立板材，逐页装夹打印。${mapAll ? `<a href="${base}/braille_map_all.md" target="_blank" rel="noopener">braille_map_all.md</a> 是整本逐方对照表。` : ""}</p>
+        `;
+      }
+    }
     return `
       <div class="preview-frame"><img src="${base}/preview.svg" alt="触觉产物预览"></div>
       ${textured}
       ${companion}
+      ${documentPages}
       <div class="action-row">
-        <a class="btn primary" href="${base}/model.stl?download=1" download="touchlearn-${ui.jobId}-model.stl">${icon("download")}下载 STL</a>
+        <a class="btn primary" href="${base}/model.stl?download=1" download="touchlearn-${ui.jobId}-model.stl">${icon("download")}下载 STL${mode === "tactile_document" ? "（第 1 页）" : ""}</a>
         <button class="btn" type="button" data-print-job>${icon("printer")}发送到打印机</button>
         <a class="btn" href="/api/jobs/${encodeURIComponent(ui.jobId)}/bundle.zip" download="touchlearn-${ui.jobId}.zip">${icon("download")}下载整包 ZIP</a>
-        <button class="btn" type="button" data-open-viewer>${icon("cube")}三维旋转查看</button>
+        ${mode === "tactile_document" ? "" : `<button class="btn" type="button" data-open-viewer>${icon("cube")}三维旋转查看</button>`}
         <a class="btn" href="${base}/compliance.md" target="_blank" rel="noopener">${icon("external")}打开合规报告</a>
       </div>
       ${evidencePanel(ui)}

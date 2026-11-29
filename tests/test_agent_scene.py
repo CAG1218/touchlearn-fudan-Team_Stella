@@ -8,6 +8,7 @@ from tests import EXAMPLES  # noqa: F401  (ensures src is on sys.path)
 from touchlearn.agent.llm import LLMResult
 from touchlearn.agent.scene import (
     SceneError,
+    build_scene_figure,
     fit_scene_page,
     generate_scene,
     match_template,
@@ -20,7 +21,7 @@ from touchlearn.agent.scene import (
 )
 from touchlearn.agent.standards import STATUS_FAIL, check_plate
 from touchlearn.geometry import build_mesh
-from touchlearn.layout import build_layout
+from touchlearn.layout import _Builder, build_layout
 from touchlearn.model import diagram_from_dict
 from touchlearn.paper import canvas_for
 
@@ -92,6 +93,32 @@ class SceneTemplateTests(unittest.TestCase):
                 self.assertTrue(mesh.stats()["watertight"])
                 # 每个图块一个编号标签，另加一条副标题标签。
                 self.assertEqual(len(layout.labels()), len(entry["scene"]["blocks"]) + 1)
+
+    def test_figure_labels_stay_inside_embedded_rectangle(self) -> None:
+        # Chinese braille runs three to six cells per word, so a label authored
+        # at the right edge of a 0-100 scene can reach past a narrow figure
+        # rectangle.  The compiler must slide the name, never the geometry.
+        entry = next(item for item in scene_templates() if item["id"] == "coordinate")
+        diagram = diagram_from_dict(diagram_for(entry["scene"], "A5"))
+        for rect in ((10.0, 40.0, 120.0, 90.0), (10.0, 40.0, 40.0, 70.0), (10.0, 40.0, 34.0, 70.0)):
+            with self.subTest(width=rect[2]):
+                builder = _Builder(diagram)
+                build_scene_figure(builder, entry["scene"], rect, id_prefix="figX")
+                for feature in builder.features:
+                    if feature.kind == "label":
+                        continue
+                    left, top, fw, fh = feature.bbox()
+                    self.assertGreaterEqual(left, rect[0] - 1e-6, feature.id)
+                    self.assertGreaterEqual(top, rect[1] - 1e-6, feature.id)
+                    self.assertLessEqual(left + fw, rect[0] + rect[2] + 1e-6, feature.id)
+                    self.assertLessEqual(top + fh, rect[1] + rect[3] + 1e-6, feature.id)
+
+    def test_over_wide_label_is_reported_instead_of_silently_clipped(self) -> None:
+        entry = next(item for item in scene_templates() if item["id"] == "coordinate")
+        diagram = diagram_from_dict(diagram_for(entry["scene"], "A5"))
+        builder = _Builder(diagram)
+        build_scene_figure(builder, entry["scene"], (10.0, 40.0, 30.0, 70.0), id_prefix="figX")
+        self.assertTrue(any("放不下盲文标签" in note for note in builder.warnings), builder.warnings)
 
     def test_auto_fit_removes_crowded_labels(self) -> None:
         for entry in scene_templates():

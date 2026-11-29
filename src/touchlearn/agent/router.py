@@ -18,7 +18,45 @@ from typing import Any, Sequence
 from .llm import chat_json, llm_status
 from .expression import ExpressionError, parse_expression
 
-SUBJECTS = {"function", "robot", "mesh", "scene", "unsupported"}
+SUBJECTS = {"function", "robot", "mesh", "scene", "document", "unsupported"}
+
+DOCUMENT_WORDS = {
+    "打印",
+    "排版",
+    "试卷",
+    "试题",
+    "题目",
+    "选择题",
+    "填空题",
+    "解答题",
+    "判断题",
+    "应用题",
+    "课文",
+    "课本",
+    "教材正文",
+    "正文",
+    "段落",
+    "短文",
+    "阅读材料",
+    "阅读理解",
+    "一页纸",
+    "这页纸",
+    "这张纸",
+    "纸上",
+    "文字",
+    "盲文文档",
+    "盲文试卷",
+    "练习题",
+    "作业",
+    "讲义",
+    "通知",
+    "document",
+    "worksheet",
+    "exam",
+    "passage",
+    "paragraph",
+    "text page",
+}
 
 ROBOT_WORDS = {
     "机械臂",
@@ -194,6 +232,7 @@ CLASSIFY_PROMPT = """请判断用户请求最适合的处理路径。
 - robot：机械臂/串联机器人，有基座、连杆、关节、末端执行器；可生成三维模型或浮雕。
 - mesh：用户已经上传 STL/OBJ，要求缩放、检查或转浮雕。
 - scene：其他二维示意图，例如几何图形、电路、流程图、坐标系、地图路线、柱状图、细胞结构、实验装置。系统会把结构排成 A5 触觉板，但不能还原照片细节。
+- document：把一段正文排版成中文盲文板，例如打印一页文字、盲文试卷、课文/讲义/练习题、通知。系统按盲文方格逐行排版，可跨页。
 - unsupported：无法可靠转成触觉 STL 的请求，例如写文章、翻译、聊天、照片美化、凭空生成任意三维物体、设计手机壳等。
 
 用户输入：
@@ -205,13 +244,14 @@ CLASSIFY_PROMPT = """请判断用户请求最适合的处理路径。
 是否已有三维文件：{mesh}
 
 只输出 JSON：
-{{"subject":"function|robot|mesh|scene|unsupported","confidence":0.0,"reason":"一句中文理由","questions":["需要用户确认的问题"],"notes":["给用户的说明"]}}
+{{"subject":"function|robot|mesh|scene|document|unsupported","confidence":0.0,"reason":"一句中文理由","questions":["需要用户确认的问题"],"notes":["给用户的说明"]}}
 规则：
 1. 有 STL/OBJ 且没有别的强意图时选 mesh。
 2. 有明确解析式时选 function；有明确机械臂结构时选 robot。
 3. 二维教材示意图选 scene，即使描述不完整；在 questions 中列出缺失信息。
-4. 只有确实无法转成线条/形状/文字/盲文的请求才选 unsupported。
-5. 不要声称你看到了附件内容；你只能根据文件名和用户文字判断。
+4. 用户要求“打印/排版一页文字”、盲文试卷、课文或讲义时选 document；纯文字正文不要选 scene。
+5. 只有确实无法转成线条/形状/文字/盲文的请求才选 unsupported。
+6. 不要声称你看到了附件内容；你只能根据文件名和用户文字判断。
 """
 
 
@@ -288,6 +328,7 @@ def _heuristic(
     has_expression: bool,
     has_spec: bool,
     has_mesh: bool,
+    has_text: bool = False,
 ) -> RouteDecision:
     stripped = (text or "").strip()
     lowered = stripped.lower()
@@ -302,25 +343,41 @@ def _heuristic(
     robot = _score(stripped, ROBOT_WORDS)
     function = _score(stripped, FUNCTION_WORDS)
     scene = _score(stripped, SCENE_WORDS)
+    document = _score(stripped, DOCUMENT_WORDS)
+    # A prose request is mostly punctuation-light at the keyword level; the
+    # sentence marks and length are the reliable signal that the user wants a
+    # page typeset rather than a diagram drawn.
+    prose_marks = stripped.count("。") + stripped.count("？") + stripped.count("！")
+    if has_text:
+        document += 3
+    if len(stripped) >= 40 and prose_marks >= 2:
+        document += 2
     if "机械臂" in stripped or "机器人" in stripped or "robotic" in lowered or "robot" in lowered:
         robot += 2
     if "函数" in stripped or "解析式" in stripped:
         function += 2
     if re.search(r"\b(?:sin|cos|tan|sqrt|log|abs|exp|ln)\s*\(", lowered) or EXPRESSION_RE.search(stripped):
         function += 2
-    if unsupported and unsupported >= max(robot, function, scene):
+    if unsupported and unsupported >= max(robot, function, scene, document):
         return RouteDecision(
             "unsupported",
             0.72,
             "请求更像写作、聊天或照片处理，无法可靠转成触觉几何。",
             "heuristic",
-            notes=["当前系统支持函数图像、机械臂、STL/OBJ，以及可用线条表达的二维示意图。"],
+            notes=["当前系统支持函数图像、机械臂、STL/OBJ、二维示意图，以及按盲文方格排版的正文文档。"],
             questions=["如果你要的是二维示意图，请说明图中的部件、连接关系和需要标注的文字。"],
         )
-    if robot >= 1 and robot >= function and robot >= scene:
+    if robot >= 1 and robot >= function and robot >= scene and robot >= document:
         return RouteDecision("robot", min(0.95, 0.62 + robot * 0.08), "描述中出现机械臂、关节或连杆等结构词。", "heuristic")
-    if function >= 1 and function >= scene and function >= robot:
+    if function >= 2 and function >= scene and function >= robot and function >= document:
         return RouteDecision("function", min(0.94, 0.62 + function * 0.08), "描述中出现函数、曲线或解析式等数学词。", "heuristic")
+    if document >= 1 and document >= scene and document >= robot and document >= function:
+        return RouteDecision(
+            "document",
+            min(0.93, 0.6 + document * 0.06),
+            "请求是把一段正文排版成盲文板，应走文档引擎而不是示意图引擎。",
+            "heuristic",
+        )
     if has_mesh:
         return RouteDecision("mesh", 0.85, "检测到三维文件，按三维模型处理。", "heuristic")
     if scene >= 1:
@@ -332,6 +389,14 @@ def _heuristic(
             "收到图片但没有足够文字说明，先按二维示意图处理。",
             "heuristic",
             questions=["请说明图片中最需要触摸的结构，以及哪些文字必须保留。"],
+        )
+    if len(stripped) >= 30:
+        return RouteDecision(
+            "document",
+            0.45,
+            "文字较长且没有图形线索，先按正文文档排版。",
+            "heuristic",
+            questions=["如果这其实是一张图，请说明图中需要触摸的结构和标注。"],
         )
     if len(stripped) >= 4:
         return RouteDecision(
@@ -358,6 +423,7 @@ def classify_request(
     has_expression: bool = False,
     has_spec: bool = False,
     has_mesh: bool = False,
+    has_text: bool = False,
     use_llm: bool = True,
     model: str | None = None,
     effort: str | None = None,
@@ -369,6 +435,7 @@ def classify_request(
         has_expression=has_expression,
         has_spec=has_spec,
         has_mesh=has_mesh,
+        has_text=has_text,
     )
     if not use_llm:
         return heuristic
@@ -394,7 +461,7 @@ def classify_request(
     if model.subject != heuristic.subject and model.confidence < 0.62 and heuristic.confidence >= 0.9:
         heuristic.notes.append(f"模型建议 {model.subject}，但强规则证据优先。")
         return heuristic
-    if model.subject == "unsupported" and heuristic.subject in {"function", "robot", "mesh"} and heuristic.confidence >= 0.9:
+    if model.subject == "unsupported" and heuristic.subject in {"function", "robot", "mesh", "document"} and heuristic.confidence >= 0.9:
         heuristic.notes.append("显式输入足以确定专用管线，未采用模型的 unsupported 判断。")
         return heuristic
     return model

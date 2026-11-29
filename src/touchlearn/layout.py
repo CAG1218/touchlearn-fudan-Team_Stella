@@ -535,7 +535,7 @@ def build_layout(diagram: Diagram) -> LayoutResult:
         result = _layout_robot(diagram)
     elif engine == "cartesian_plot":
         result = _layout_quadratic(diagram)
-    elif engine in {"function_plot", "robot_relief", "scene"}:
+    elif engine in {"function_plot", "robot_relief", "scene", "document"}:
         # Imported lazily: the agent layout engines themselves build on the
         # primitives in this module.
         from .agent.parametric import build_function_layout, build_robot_layout
@@ -545,6 +545,10 @@ def build_layout(diagram: Diagram) -> LayoutResult:
             result = build_function_layout(diagram)
         elif engine == "robot_relief":
             result = build_robot_layout(diagram)
+        elif engine == "document":
+            from .agent.document import build_document_layout
+
+            result = build_document_layout(diagram)
         else:
             result = build_scene_layout(diagram)
     else:

@@ -832,6 +832,83 @@ def encode_text(text: str, *, full_tone: bool = False) -> list[tuple[int, ...]]:
     return _layout_cells(text, full_tone=full_tone)
 
 
+def cell_count(text: str, *, full_tone: bool = False) -> int:
+    """Number of braille cells ``text`` prints, word separators included."""
+    return len(_layout_cells(text, full_tone=full_tone))
+
+
+def split_units(text: str, *, full_tone: bool = False) -> list[dict[str, object]]:
+    """Split ``text`` into line-break atoms that keep the printed cell stream.
+
+    Each atom is one 连写 word, one maths symbol group or one punctuation
+    mark.  ``cells`` is how many braille cells that atom occupies and
+    ``sep_before`` says the standard blank cell between two words must be
+    printed before it when the atom does not start a line.  Expanding the
+    atoms with those separators reproduces :func:`encode_text` exactly, so a
+    layout may wrap at atom boundaries without changing a single dot.
+
+    Trailing punctuation is folded into the preceding atom so a line never
+    starts with ``，。、``.  Callers that need a break opportunity inside a
+    very long unsegmented run can split ``text`` themselves and re-encode.
+    """
+    atoms: list[dict[str, object]] = []
+    pending_space = False
+    after_punct = False
+    for piece in _pieces(text, full_tone=full_tone):
+        if piece.kind == "blank":
+            # Two different blank pieces exist.  ``_math_pieces`` emits its own
+            # internal spacing with a symbol name; that belongs to the maths
+            # run and must not become a word separator, or "2+3" would
+            # re-encode as "2 + 3".  The 分词空方 that ``_pieces`` inserts
+            # between two word units is a real printed empty cell, so the atom
+            # after it must carry ``sep_before``; dropping it would undercount
+            # the line by one cell and the final width guard would reject text
+            # that actually fits.
+            if not piece.symbol:
+                pending_space = True
+                after_punct = False
+            continue
+        if piece.kind == "space":
+            pending_space = True
+            after_punct = False
+            continue
+        cells = len(piece.cells)
+        if piece.kind == "punct" and atoms and not pending_space:
+            atoms[-1]["text"] = str(atoms[-1]["text"]) + piece.text
+            atoms[-1]["cells"] = int(atoms[-1]["cells"]) + cells
+            after_punct = True
+            continue
+        if piece.kind == "math" and atoms and atoms[-1]["kind"] == "math" and not pending_space:
+            atoms[-1]["text"] = str(atoms[-1]["text"]) + piece.text
+            atoms[-1]["cells"] = int(atoms[-1]["cells"]) + cells
+            continue
+        if (
+            piece.kind == "han"
+            and atoms
+            and atoms[-1]["kind"] == "word"
+            and not pending_space
+            and not after_punct
+        ):
+            # A run of Chinese may be broken at a word boundary.  Punctuation
+            # closes that boundary: fold ``，。、`` into the atom before it,
+            # then start the next word fresh so a wrapped line never begins
+            # with a stray mark and never fuses two words into one long atom.
+            atoms[-1]["text"] = str(atoms[-1]["text"]) + piece.text
+            atoms[-1]["cells"] = int(atoms[-1]["cells"]) + cells
+            continue
+        atoms.append(
+            {
+                "kind": "word" if piece.kind == "han" else piece.kind,
+                "text": piece.text,
+                "cells": cells,
+                "sep_before": pending_space,
+            }
+        )
+        pending_space = False
+        after_punct = False
+    return atoms
+
+
 def _syllable_groups(text: str) -> list[list[tuple[int, ...]]]:
     """Backward-compatible word groups (each group is one 词)."""
     return [

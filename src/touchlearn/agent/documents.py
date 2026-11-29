@@ -14,11 +14,14 @@ blank page is not turned into a fake "scan": it is reported as blank.
 
 from __future__ import annotations
 
+import html
 import json
+import re
 import shutil
 import subprocess
 import tempfile
 import uuid
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -271,11 +274,44 @@ def _extract_pdf(path: Path, raster_dir: Path | None = None) -> DocumentText:
         return DocumentText(False, message=f"PDF 读取失败：{error}")
 
 
+def _extract_docx(path: Path) -> DocumentText:
+    """Read the body of a .docx without requiring python-docx.
+
+    A DOCX is a zip archive; ``word/document.xml`` holds the body.  Converting
+    paragraph ends to newlines and removing the remaining markup recovers the
+    text a teacher would want on the plate, with table cells kept apart by a
+    tab.  Fields, drawings and headers are skipped rather than guessed at.
+    """
+    try:
+        with zipfile.ZipFile(path) as archive:
+            xml = archive.read("word/document.xml").decode("utf-8", errors="replace")
+    except KeyError:
+        return DocumentText(False, message="DOCX 缺少 word/document.xml，文件可能已损坏。")
+    except (zipfile.BadZipFile, OSError) as error:
+        return DocumentText(False, message=f"DOCX 读取失败：{error}")
+    xml = re.sub(r"</w:(?:p|tr)>", "\n", xml)
+    xml = re.sub(r"</w:tc>", "\t", xml)
+    xml = re.sub(r"<w:tab[^>]*/>", "\t", xml)
+    xml = re.sub(r"<w:br[^>]*/>", "\n", xml)
+    text = re.sub(r"<[^>]+>", "", xml)
+    text = html.unescape(text).replace("\r", "")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if not text:
+        return DocumentText(False, message="DOCX 里没有可读取的正文文字。")
+    bounded, truncated = _bounded(text)
+    return DocumentText(True, text=bounded, message="已读取 DOCX 正文。", truncated=truncated)
+
+
 def extract_document(path: Path, *, raster_dir: Path | None = None) -> DocumentText:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
         return _extract_pdf(path, raster_dir=raster_dir)
-    if suffix not in {".txt", ".json"}:
+    if suffix == ".docx":
+        return _extract_docx(path)
+    if suffix == ".doc":
+        return DocumentText(False, message="旧版 .doc 不支持直接读取，请另存为 .docx 或 PDF 后上传。")
+    if suffix not in {".txt", ".json", ".md"}:
         return DocumentText(False, message="该文件类型不提供文字内容。")
     try:
         if path.stat().st_size > 30 * 1024 * 1024:

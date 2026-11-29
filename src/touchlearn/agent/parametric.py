@@ -129,6 +129,16 @@ def _inside(bbox: BBox, width: float, height: float, margin: float) -> bool:
     )
 
 
+def _inside_rect(bbox: BBox, bounds: BBox) -> bool:
+    left, top, width, height = bounds
+    return (
+        bbox[0] >= left - 0.25
+        and bbox[1] >= top - 0.25
+        and bbox[0] + bbox[2] <= left + width + 0.25
+        and bbox[1] + bbox[3] <= top + height + 0.25
+    )
+
+
 def _candidate_positions(anchor: Point, label_width: float, label_height: float) -> list[Point]:
     ax, ay = anchor
     positions: list[Point] = []
@@ -186,12 +196,15 @@ def _place_label(
     preferred: Point | None = None,
     braille_text: str | None = None,
     require_clear: bool = False,
+    bounds: BBox | None = None,
 ) -> Feature | None:
     """Place a text+braille label near ``anchor`` without touching other ink.
 
     ``require_clear`` returns ``None`` instead of placing a crowded fallback,
     so a caller can try several anchors along a feature and keep the first one
-    with real clearance.
+    with real clearance.  ``bounds`` confines the label to a sub-rectangle of
+    the plate, which the document engine uses for a figure embedded between
+    braille paragraphs; the label must not drift out of its figure.
     """
     width, height = _label_size(text, text_height, braille_text)
     positions = _candidate_positions(anchor, width, height)
@@ -212,7 +225,10 @@ def _place_label(
             braille_text=braille_text,
         )
         bbox = candidate.bbox()
-        if not _inside(bbox, builder.diagram.canvas.width_mm, builder.diagram.canvas.height_mm, margin):
+        if bounds is not None:
+            if not _inside_rect(bbox, bounds):
+                continue
+        elif not _inside(bbox, builder.diagram.canvas.width_mm, builder.diagram.canvas.height_mm, margin):
             continue
         if any(_rect_overlap(bbox, rect, 0.5) for rect in reserved):
             continue

@@ -864,6 +864,41 @@ def _mapper(box: tuple[float, float, float, float]) -> tuple[float, float, float
     return left, top, width, height, to_mm
 
 
+def _clamp_label(
+    x: float,
+    y: float,
+    ink_width: float,
+    ink_height: float,
+    box: tuple[float, float, float, float],
+    *,
+    pad: float = 0.0,
+) -> tuple[float, float]:
+    """Slide a point-anchored label until its ink stays inside ``box``.
+
+    A scene uses normalised 0-100 coordinates, but Chinese braille is three to
+    six cells wide per word, so a label authored at the far right of a drawing
+    can reach past the plate edge once it is mapped to millimetres.  Outlines
+    must never move (that would falsify the geometry); a label is only a name,
+    so sliding it left or up keeps both the reading order and the geometry
+    intact.  If a label is wider than the whole box it is pinned to the left
+    edge and the caller warns that the figure needs more room.
+    """
+    left, top, width, height = box
+    right = left + width
+    bottom = top + height
+    ink_left = x - pad
+    ink_top = y - pad
+    if ink_width >= width or ink_left < left:
+        x = left + pad
+    elif ink_left + ink_width > right:
+        x = right - ink_width + pad
+    if ink_height >= height or ink_top < top:
+        y = top + pad
+    elif ink_top + ink_height > bottom:
+        y = bottom - ink_height + pad
+    return x, y
+
+
 def _add_primitive(builder: _Builder, feature: Feature, primitive: dict[str, Any], to_mm: Any, box: tuple[float, float, float, float]) -> None:
     left, top, width, height = box
     kind = primitive["type"]
@@ -884,7 +919,11 @@ def _add_primitive(builder: _Builder, feature: Feature, primitive: dict[str, Any
     elif kind == "point":
         cx, cy = to_mm((primitive["cx"], primitive["cy"]))
         radius = primitive["r"] / 100.0 * min(width, height)
-        builder.circle(feature, cx, cy, max(0.8, radius))
+        # A junction dot is a point symbol, and a tactile point below 2 mm in
+        # diameter disappears under a fingertip.  A figure embedded in a short
+        # band scales the 0-100 box down, so the floor is applied in mm rather
+        # than in the author's units.
+        builder.circle(feature, cx, cy, max(1.0, radius))
     elif kind == "arc":
         cx, cy = to_mm((primitive["cx"], primitive["cy"]))
         radius = primitive["r"] / 100.0 * min(width, height)
@@ -908,7 +947,17 @@ def _add_primitive(builder: _Builder, feature: Feature, primitive: dict[str, Any
         ).strip()
         if not value:
             return
+        text_height = float(primitive.get("height") or 6.0)
         x, y = to_mm((primitive["x"], primitive["y"]))
+        pad = font.stroke_width(text_height) / 2.0
+        x, y = _clamp_label(
+            x,
+            y,
+            text_width(value, text_height) + 2.0 * pad,
+            text_height + 2.0 * pad,
+            box,
+            pad=pad,
+        )
         builder.text(feature, x, y, value, primitive["height"])
     elif kind == "braille":
         x, y = to_mm((primitive["x"], primitive["y"]))
@@ -916,7 +965,18 @@ def _add_primitive(builder: _Builder, feature: Feature, primitive: dict[str, Any
         # UEB uses lowercase cells plus a capital sign, so the Latin path keeps
         # lowering the text it always did.  Chinese braille is case-free and
         # must reach cnbraille untouched.
-        builder.braille(feature, x, y, text if tactile_braille.contains_chinese(text) else text.lower())
+        display = text if tactile_braille.contains_chinese(text) else text.lower()
+        ink_width = tactile_braille.width(display)
+        ink_height = tactile_braille.height(display)
+        x, y = _clamp_label(x, y, ink_width, ink_height, box)
+        if ink_width > box[2]:
+            note = (
+                f"图形区宽 {box[2]:.0f} mm 放不下盲文标签「{text}」（需 {ink_width:.0f} mm），"
+                "已贴左放置；请加大图形宽度或换更短的标签。"
+            )
+            if note not in builder.warnings:
+                builder.warnings.append(note)
+        builder.braille(feature, x, y, display)
     else:
         raise SceneError(f"未知图元：{kind}")
 
@@ -1054,6 +1114,82 @@ def build_scene_layout(diagram: Diagram) -> LayoutResult:
         trace=builder.trace,
         warnings=builder.warnings,
     )
+
+
+# ---------------------------------------------------------------------------
+# Embedding a scene inside another layout
+# ---------------------------------------------------------------------------
+
+
+def build_scene_figure(
+    builder: _Builder,
+    scene: dict[str, Any],
+    rect: tuple[float, float, float, float],
+    *,
+    id_prefix: str,
+    warnings: list[str] | None = None,
+) -> int:
+    """Draw one normalised scene into an arbitrary millimetre rectangle.
+
+    The document engine calls this to put a touchable diagram between braille
+    paragraphs.  Only the body of the scene is drawn: the plate title, footer
+    and QR corner belong to the page, and a second raised title inside a
+    figure would be read as body text and break the reading order.
+
+    Primitive sizes are never scaled.  A 1.6 mm dot and a 1.2 mm line feel the
+    same here as on a full-page diagram; only the 0-100 mapping box changes,
+    so a circuit or a geometry sketch keeps every stroke width the user chose.
+    Labels carry the same numbered index and Chinese braille name as a
+    full-page scene, but are confined to ``rect`` so they cannot drift into a
+    neighbouring paragraph.
+    """
+    left, top, width, height = rect
+    if width < 30.0 or height < 30.0:
+        raise SceneError("图形区小于 30 mm，放不下可触摸的示意图；请加大图形高度或换更大的纸张。")
+
+    box = (left, top, width, height)
+    to_mm = _mapper(box)[4]
+    obstacles: list[Feature] = []
+    placed: list[tuple[int, dict[str, Any], Feature]] = []
+    for index, block in enumerate(scene.get("blocks") or [], start=1):
+        feature = builder.feature(
+            f"{id_prefix}_{block['id']}",
+            block.get("kind") or "scene",
+            label=block.get("label") or "",
+            semantic_id=f"{id_prefix}:{block['id']}",
+            index=index,
+        )
+        for primitive in block["primitives"]:
+            _add_primitive(builder, feature, primitive, to_mm, box)
+        obstacles.append(feature)
+        placed.append((index, block, feature))
+
+    for index, block, feature in placed:
+        if block.get("show_label") is False:
+            continue
+        anchor = block.get("marker")
+        if anchor is None:
+            bbox = feature.bbox()
+            anchor = (bbox[0], bbox[1])
+        else:
+            anchor = to_mm(tuple(anchor))
+        braille_label = _plate_text(block.get("label_zh") or block.get("label") or "", 24)
+        _place_label(
+            builder,
+            f"{id_prefix}_label_{block['id']}",
+            str(index),
+            anchor,
+            obstacles,
+            (),
+            0.0,
+            semantic_id=f"{id_prefix}:{block['id']}",
+            index=index,
+            text_height=3.4,
+            preferred=(1.0, -1.0),
+            braille_text=braille_label or None,
+            bounds=rect,
+        )
+    return len(placed)
 
 
 # ---------------------------------------------------------------------------

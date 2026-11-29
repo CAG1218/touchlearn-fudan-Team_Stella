@@ -28,3 +28,15 @@
 - 会话截图只覆盖调研与实跑环节；代码编写与调试以提交、修复报告、测试用例与演练 JSON 作为留痕，不补拍、不伪造。
 - 证据包路径：`CAG想记住的+初赛正式+企业赛道材料/企业赛道材料/证据包/`（含降级演练 JSON 与工具截图，不入本仓库）。
 - 大模型只承担理解任务，几何、盲文、可打印性与合规结论始终由本地确定性代码生成。
+
+## 四、天禧 AI 会话记录（2026-11-29，v0.6.0）
+
+| # | 任务 | 涉及文件 | 验证方式 |
+|---|---|---|---|
+| 1 | 定位并复现整页场景板 `block_axes` 越界 | `src/touchlearn/agent/scene.py`（只读排查） | `fit_scene_page` + 逐图元 bbox，确认越界的是“横轴”盲文标签（5 方≈31.8 mm） |
+| 2 | 统一修复点锚定标签越界 | `src/touchlearn/agent/scene.py` | 9 个模板编译 0 溢出；嵌入矩形标签不越界；超宽标签给警告 |
+| 3 | 文档引擎支持图形块与按毫米分页 | `src/touchlearn/agent/document.py` | `[[图]]` 绑定、图形原子、图文同页、成组不跨页均有单测 |
+| 4 | Agent / API / 前端支持图文混排 | `src/touchlearn/agent/agent.py`、`server.py`、`static/app.js` | HTTP 预览用例返回 `figures` 与 `stats.figures` |
+| 5 | 补测试、文档与版本号 | `tests/test_document.py`、`tests/test_agent_scene.py`、`tests/test_agent_server.py`、`docs/document_spec.md`、`docs/roadmap.md`、`docs/architecture.md`、`README.md`、`pyproject.toml`、`deploy/*` | 全量 `python -m unittest discover -t . -s tests` |
+
+说明：本会话未修改 `.env.example`（无新增环境变量）；修复与功能记录见 `docs/fix-reports/2026-11-29-document-figure-plate.md`。

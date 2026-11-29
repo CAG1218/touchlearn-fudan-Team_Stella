@@ -12,7 +12,7 @@
 - 模型换供应商不影响几何结果；
 - 每个判断都能在 `decision_trace.json` 和 `compliance.json` 里找到依据。
 
-### 四种输入，四条确定性链路
+### 五种输入，五条确定性链路
 
 | 输入 | 上游理解 | 确定性编译 |
 |---|---|---|
@@ -20,8 +20,9 @@
 | 机械臂图片/工程图/描述 | 视觉模型或参数抽取 | `robot_relief` 或体积模型 |
 | STL/OBJ | 本地网格解析 | 缩放立体或高度场浮雕 |
 | 电路/流程图/几何/细胞等 | 模型生成场景 JSON 或离线模板 | `scene` |
+| 试卷/讲义/正文 | 本地提取 PDF/DOCX/TXT 或直接粘贴 | `document` |
 
-四个引擎共享同一套画布、图元、几何、可打印性和输出代码，不各写一套。
+五个引擎共享同一套画布、图元、几何、可打印性和输出代码，不各写一套。正文类长文字走文档引擎，不塞进场景板标签。
 
 ### 先确认，再出件
 
@@ -86,7 +87,8 @@ flowchart TB
 - `router.py`：意图分类与函数抽取，模型优先、关键词兜底。
 - `llm.py`：OpenAI 兼容传输，覆盖多家预置；不硬编码密钥。
 - `vision.py`：图片理解的任务提示与字段校验；未配置时明确返回“只留档”。
-- `documents.py`：PDF/TXT/JSON 文字读取与场景 JSON 识别。
+- `documents.py`：PDF/DOCX/TXT/JSON 文字读取与场景 JSON 识别。
+- `document.py`：盲文文档引擎；规范化、结构识别、按方换行、图形块绑定、按行数或按毫米分页与逐页排版。
 - `scene.py`：归一化场景、图元校验、8 个离线模板、场景讲解词。
 
 ### 2.2 确定性内核
@@ -166,15 +168,16 @@ flowchart TB
 2. 显式解析式 → `function`；
 3. 显式机械臂规格 → `robot`；
 4. 只有 STL/OBJ → `mesh`；
-5. 有文本/图片 → 模型分类；
-6. 模型不可用 → 关键词评分；
-7. 都不成立 → `unsupported`。
+5. 有正文文字且指向打印/排版 → `document`；
+6. 有文本/图片 → 模型分类；
+7. 模型不可用 → 关键词评分；
+8. 都不成立 → `unsupported`。
 
 每个决定写进草稿的 `fields.routing`：`subject`、`confidence`、`reason`、`provider`、`notes`、`questions`。前端直接展示理由，评委可以看到“为什么走这条链路”。
 
 ### 4.3 草稿
 
-四种草稿共用 `Draft` 结构：
+五类草稿共用 `Draft` 结构：
 
 ```text
 id, subject, output_mode, confidence, ready,
@@ -194,7 +197,8 @@ fields, questions, notes, files, created_at
 - `_build_robot_relief` → `build_robot_layout`；
 - `_build_robot_volume` → 运动链体积模型；
 - `_build_mesh` → 缩放立体或高度场浮雕；
-- `_build_scene` → `normalize_scene` → `diagram_from_dict` → `build_layout` → `build_mesh`。
+- `_build_scene` → `normalize_scene` → `diagram_from_dict` → `build_layout` → `build_mesh`；
+- `_build_document` → 逐页 `_document_payload` → `build_layout` → 每页一个 STL/SVG/对照表。
 
 构建过程通过 `report_progress` 写 `job.json`，前端轮询 `/api/jobs/<id>`。完成后写合规报告、清单、二维码、音频和下载包。
 
@@ -230,6 +234,17 @@ fields, questions, notes, files, created_at
 
 A5 上内容框为 `(8, 28.5, 132, 137.5)` mm：拉丁标题在 `y=5.0`，中文盲文标题在 `y=11.9`，副标题在 `y=21.7`，顶部留 28.5 mm 以保证副标题与图形之间仍有 2 mm 净空，底部留给页脚和二维码。用户显式指定规格时 `fit_scene_page` 不再升档，只把拥挤情况写进警告和合规报告。
 
+
+### `document`
+
+1. `normalize_document` 把纯文本、块列表或已确认的规范化 spec 统一成同一结构，并记录替换与移除的字符；
+2. `sanitize_text` 只做可逆、可解释的替换（全角转半角、`℃`→摄氏度、`%`→百分之、千分位逗号、`x^2`→的平方）；
+3. `wrap_text` 按盲文方数换行，词间空方计入宽度，超长汉字串按字切分；
+4. `typeset_document` 用固定 12 mm 行距、每段首行空 2 方分页，标题不落页末，页数超限时按 A5→A4→A3 升档；文档含图形块时改用按毫米分页，图形原子、不跨页；
+5. `build_document_layout` 每页生成一个 `LayoutResult`：页眉标题、分隔线、正文、图形块（嵌入式场景）、页脚页码、品牌行和二维码预留区；
+6. 构建时每页单独写 STL、SVG、对照表和决策记录，多页再合并 `braille_map_all.md`。
+
+正文行距、每行方数和兼容边界见 [`document_spec.md`](document_spec.md)。
 ## 6. 触觉图元与几何
 
 布局层产生以下图元：

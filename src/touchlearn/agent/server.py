@@ -895,6 +895,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send_json({"ok": True, **preview})
             return
+        if path == "/api/document-preview":
+            payload = self._read_json()
+            if payload is None:
+                return
+            try:
+                preview = self.state.agent.preview_document(payload)
+            except ValueError as error:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+                return
+            except Exception as error:  # pragma: no cover - defensive
+                self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, f"预览失败：{error}")
+                return
+            self._send_json({"ok": True, **preview})
+            return
         if path == "/api/scene-edit":
             payload = self._read_json()
             if payload is None:

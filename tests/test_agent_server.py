@@ -265,6 +265,51 @@ class AgentServerTests(unittest.TestCase):
         self.assertIn("filename*=UTF-8''", header)
         self.assertIn("%E8%A7%A6", header)
 
+    def test_document_preview_typesets_pages(self) -> None:
+        payload = self.post_json(
+            "/api/document-preview",
+            {
+                "document_text": "三年级口算练习\n一、口算\n1、25+37=\n2、84-29=",
+                "title": "三年级口算练习",
+                "paper": "A5",
+            },
+        )
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["paper"], "A5")
+        self.assertEqual(payload["page_index"], 1)
+        self.assertGreaterEqual(payload["pages"], 1)
+        self.assertGreater(payload["stats"]["cells_per_line"], 0)
+        self.assertGreaterEqual(payload["stats"]["line_pitch_mm"], 10.0)
+        self.assertIn("<svg", payload["svg"])
+        texts = [line["text"] for line in payload["page"]["lines"]]
+        self.assertIn("一、口算", texts)
+        self.assertNotIn("三年级口算练习", texts)  # the title is the running header
+
+    def test_document_preview_embeds_figures(self) -> None:
+        payload = self.post_json(
+            "/api/document-preview",
+            {
+                "document_text": "物理练习\n一、下面这个电路闭合开关后会亮吗？\n[[图]]",
+                "title": "物理练习",
+                "paper": "A4",
+                "figures": [{"template": "circuit", "text": "开关与灯泡"}],
+            },
+        )
+        self.assertTrue(payload["ok"])
+        self.assertGreaterEqual(payload["stats"]["figures"], 1)
+        self.assertTrue(payload["figures"])
+        self.assertEqual(payload["figures"][0]["caption"], "图1，开关与灯泡")
+        kinds = [line["kind"] for line in payload["page"]["lines"]]
+        self.assertIn("figure", kinds)
+        self.assertIn("<svg", payload["svg"])
+
+    def test_document_preview_rejects_empty_text(self) -> None:
+        with self.assertRaises(HTTPError) as caught:
+            self.post_json("/api/document-preview", {"document_text": "   \n  "})
+        self.assertEqual(caught.exception.code, 400)
+        body = json.loads(caught.exception.read().decode("utf-8"))
+        self.assertIn("正文", body["error"])
+
     def test_function_preview_recomputes_auto_window(self) -> None:
         payload = self.post_json(
             "/api/function-preview",

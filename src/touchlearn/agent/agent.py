@@ -46,7 +46,7 @@ from ..model3d import (
 )
 from ..paper import canvas_for, choose_paper, paper_name, paper_size, parse_paper
 from ..stl import sha256_file, write_binary_stl
-from ..svg import write_svg
+from ..svg import layout_to_svg, write_svg
 from . import __version__ as agent_version
 from .audio import (
     available_voices,
@@ -59,6 +59,13 @@ from .audio import (
     synthesize_speech,
 )
 from .documents import extract_document, scene_from_text
+from .document import (
+    DocumentError,
+    document_narration,
+    document_plain_text,
+    estimate_paper,
+    normalize_document,
+)
 from .expression import Expression, ExpressionError, parse_expression, strip_function_prefix
 from .circuit import CircuitError, circuit_from_scene, circuit_to_scene, normalize_circuit
 from .llm import llm_status, resolve_selection
@@ -130,9 +137,16 @@ from .volumetric import (
 
 Progress = Callable[[int, str], None]
 
-ALLOWED_UPLOADS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".pdf", ".stl", ".obj", ".txt", ".json"}
+ALLOWED_UPLOADS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp",
+    ".pdf", ".stl", ".obj", ".txt", ".json", ".docx", ".md",
+}
 MAX_FILE_BYTES = 30 * 1024 * 1024
 MAX_TOTAL_BYTES = 80 * 1024 * 1024
+# A document build writes one plate per page.  Thirty A3 plates is already a
+# large print run; beyond that the honest answer is to split the file, not to
+# queue an unbounded job.
+MAX_DOCUMENT_PAGES = 30
 
 DEFAULT_CONSTRAINTS = {
     "max_features": 12,
@@ -172,6 +186,177 @@ def _plate_constraints(thickness_mm: Any) -> dict[str, Any]:
     if thickness is not None:
         constraints["base_thickness_mm"] = thickness
     return constraints
+
+
+def _document_figures(payload: dict[str, Any]) -> list[Any]:
+    """Figures offered alongside a document body.
+
+    The frontend can send an explicit ``figures`` list, or reuse the circuit
+    editor / scene JSON the user already confirmed.  Accepting both is what
+    lets "盲文题目 + 可摸电路图" arrive through one payload without a second
+    upload.
+    """
+    raw = payload.get("figures")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            raw = None
+    if isinstance(raw, dict):
+        raw = [raw]
+    figures: list[Any] = list(raw) if isinstance(raw, list) else []
+    if not figures:
+        for key in ("circuit", "scene", "roadmap"):
+            value = payload.get(key)
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except json.JSONDecodeError:
+                    value = None
+            if isinstance(value, dict):
+                figures.append({key: value})
+                break
+    return [item for item in figures if item]
+
+
+def _document_figure_summary(result: Any) -> list[dict[str, Any]]:
+    """Per-page list of embedded figures, for the UI and the build record."""
+    return [
+        {
+            "page": page.index + 1,
+            "figure_id": line.figure_id,
+            "caption": line.caption,
+            "height_mm": line.height_mm,
+            "blocks": len((line.scene or {}).get("blocks") or []),
+        }
+        for page in result.pages
+        for line in page.lines
+        if line.kind == "figure"
+    ]
+
+
+def _document_spec(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalise the document input shared by analyse, preview and build.
+
+    A confirmed spec carries ``sanitized: true`` and its exact braille source
+    text; it is reused verbatim so re-running a build cannot silently change a
+    dot.  When the user edits the plain-text editor the text no longer matches
+    that spec, and the text wins: `_blocks_from_plain` re-detects headings,
+    questions and options deterministically, while figures follow their
+    ``[[图]]`` markers.
+    """
+    title = str(payload.get("title") or "").strip()
+    subtitle = str(payload.get("subtitle") or "").strip()
+    figures = _document_figures(payload)
+    raw = payload.get("document")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            raw = None
+    raw_text = str(payload.get("document_text") or "").strip()
+
+    structured: dict[str, Any] | None = None
+    if isinstance(raw, dict):
+        structured = normalize_document(
+            raw,
+            fallback_title=title or "盲文文档",
+            sanitize=raw.get("sanitized") is not True,
+            figures=figures,
+        )
+    if structured is not None and (not raw_text or raw_text == document_plain_text(structured)):
+        spec = structured
+    elif raw_text:
+        # A plain string goes through the structural splitter, which detects
+        # headings, numbered questions and A/B/C options.  Passing a dict with
+        # a ``text`` key would instead create a single opaque paragraph.
+        # Figures that were already confirmed are re-bound to their markers so
+        # editing the words never silently drops the diagrams.
+        carried = [
+            block
+            for block in (structured or {}).get("blocks", [])
+            if block.get("type") == "figure"
+        ]
+        spec = normalize_document(
+            raw_text,
+            fallback_title=title or "盲文文档",
+            figures=figures or carried,
+        )
+        if carried and not figures:
+            spec.setdefault("warnings", []).append(
+                "正文已修改；原有图形按“图”标记顺序保留，请核对图形位置。"
+            )
+    elif structured is not None:
+        spec = structured
+    else:
+        plain = str(payload.get("text") or "").strip()
+        if not plain:
+            raise DocumentError("没有可排版的正文。请粘贴文字，或上传含文字的 PDF/DOCX/TXT。")
+        spec = normalize_document(plain, fallback_title=title or "盲文文档", figures=figures)
+    if title:
+        spec["title"] = title
+    if subtitle:
+        spec["subtitle"] = subtitle
+    first = spec["blocks"][0] if spec["blocks"] else None
+    if (
+        first
+        and first["type"] in {"heading", "paragraph"}
+        and len(first["text"]) <= 24
+        and first["text"][-1] not in "，。；：、？！,.;:?!"
+    ):
+        # A worksheet usually starts with its own title; printing it twice
+        # wastes a whole line on every page.  Only a short first block that
+        # does not read like a sentence is promoted, and the body must keep at
+        # least one block so the page is never left empty.  When the caller
+        # already supplied the same title explicitly, drop the duplicate too so
+        # the preview and the build agree.
+        if not title:
+            spec["title"] = first["text"]
+            spec["title_from_first_line"] = True
+            drop_first = True
+        else:
+            drop_first = first["text"] == title
+        if drop_first and len(spec["blocks"]) > 1:
+            spec["blocks"] = spec["blocks"][1:]
+    return spec
+
+
+_REPORT_SEVERITY = {
+    STATUS_FAIL: 4,
+    STATUS_DEVIATION: 3,
+    STATUS_REVIEW: 2,
+    STATUS_PASS: 1,
+    STATUS_NA: 0,
+}
+
+
+def _merge_reports(reports: Sequence[ComplianceReport], paper: str) -> ComplianceReport:
+    """Merge per-page reports, keeping the worst status for each rule.
+
+    A document is a stack of plates; a rule that fails on page 3 must not be
+    hidden by page 1 passing it.  Metrics stay per page because bounds and mesh
+    counts are page-specific.
+    """
+    if not reports:
+        return ComplianceReport(profile="durable-fdm")
+    merged = ComplianceReport(profile=reports[0].profile)
+    seen: dict[str, Check] = {}
+    order: list[str] = []
+    for report in reports:
+        for check in report.checks:
+            previous = seen.get(check.rule_id)
+            if previous is None:
+                seen[check.rule_id] = check
+                order.append(check.rule_id)
+            elif _REPORT_SEVERITY.get(check.status, 0) > _REPORT_SEVERITY.get(previous.status, 0):
+                seen[check.rule_id] = check
+    merged.checks = [seen[rule_id] for rule_id in order]
+    merged.metrics = {
+        "paper": paper,
+        "pages": len(reports),
+        "page_metrics": [dict(report.metrics) for report in reports],
+    }
+    return merged
 
 
 def _utc_now() -> str:
@@ -732,6 +917,7 @@ class TouchLearnAgent:
             "robot",
             "mesh",
             "scene",
+            "document",
             "model3d",
             "reconstruct",
             "unsupported",
@@ -812,14 +998,14 @@ class TouchLearnAgent:
         ).strip()
 
         # Text-bearing uploads are part of the request.  Images and meshes are
-        # handled by their own readers; PDF/TXT/JSON are read here so a user can
-        # drop a worksheet or a scene JSON without retyping its content.
+        # handled by their own readers; PDF/TXT/JSON/DOCX/MD are read here so a
+        # user can drop a worksheet or a scene JSON without retyping its content.
         document_texts: list[str] = []
         document_notes: list[str] = []
         scene_document: dict[str, Any] | None = None
         scene_document_name = ""
         for item in files:
-            if item["extension"] not in {".pdf", ".txt", ".json"}:
+            if item["extension"] not in {".pdf", ".txt", ".json", ".docx", ".md"}:
                 continue
             document = extract_document(
                 draft_dir / str(item["path"]),
@@ -989,6 +1175,7 @@ class TouchLearnAgent:
                     has_expression=bool(str(payload.get("expression") or "").strip()),
                     has_spec=bool(payload.get("spec")),
                     has_mesh=bool(mesh_files),
+                    has_text=bool(document_texts) or isinstance(payload.get("document"), dict),
                     model=selection.get("model") or None,
                     effort=selection.get("effort") or None,
                     vision_model=selection.get("vision_model") or None,
@@ -1005,6 +1192,8 @@ class TouchLearnAgent:
             draft = self._analyze_mesh(payload, draft_id, files, mesh_files)
         elif subject == "scene":
             draft = self._analyze_scene(payload, draft_id, files, images=images, route=route, selection=selection)
+        elif subject == "document":
+            draft = self._analyze_document(payload, draft_id, files, route=route, selection=selection)
         elif subject == "model3d":
             draft = self._analyze_model3d(
                 payload,
@@ -2469,6 +2658,265 @@ class TouchLearnAgent:
         except (SceneEditError, ValueError) as error:
             raise ValueError(str(error)) from error
 
+    # ------------------------------------------------------------------
+    # Braille document
+    # ------------------------------------------------------------------
+
+    def _document_payload(
+        self,
+        spec: dict[str, Any],
+        paper: str,
+        page_index: int,
+        *,
+        pages: int,
+        title: str,
+        subtitle: str,
+        fields: dict[str, Any],
+        audio: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Build the diagram contract for one page of a braille document."""
+        return {
+            "schema_version": "0.2.0",
+            "id": f"document-{_slug(str(spec.get('title') or title), 'document')}",
+            "title": title or str(spec.get("title") or "盲文文档"),
+            "title_zh": subtitle or str(spec.get("title") or title or "盲文文档"),
+            "domain": "document",
+            "canvas": canvas_for(paper),
+            # The document engine reads its content from ``layout.options``;
+            # this placeholder satisfies the diagram contract's non-empty
+            # element rule without pretending a block is a scene object.
+            "source": {"kind": "document", "ref": str(fields.get("source_text") or "user request")[:200]},
+            "elements": [
+                {
+                    "id": "document",
+                    "kind": "document",
+                    "label": "BODY",
+                    "label_zh": "正文",
+                    "order": 1,
+                    "semantics": {
+                        "blocks": len(spec.get("blocks") or []),
+                        "page": page_index + 1,
+                        "pages": pages,
+                    },
+                }
+            ],
+            "relations": [],
+            "layout": {
+                "engine": "document",
+                "options": {"document": spec, "paper": paper, "page_index": page_index},
+            },
+            "constraints": _plate_constraints(fields.get("thickness_mm")),
+            "audio": audio,
+        }
+
+    def preview_document(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Typeset a document and return page metadata plus a page SVG."""
+        try:
+            spec = _document_spec(payload)
+            paper, result, paper_notes = estimate_paper(spec, str(payload.get("paper") or ""))
+        except DocumentError as error:
+            raise ValueError(str(error)) from error
+        if len(result.pages) > MAX_DOCUMENT_PAGES:
+            raise ValueError(
+                f"排版后共 {len(result.pages)} 页，超过单次 {MAX_DOCUMENT_PAGES} 页上限；请按章节拆分文件后分批打印。"
+            )
+        page_count = len(result.pages)
+        try:
+            page_index = int(payload.get("page_index") or 0)
+        except (TypeError, ValueError):
+            page_index = 0
+        page_index = max(0, min(page_index, page_count - 1))
+        title = str(spec.get("title") or "盲文文档")
+        subtitle = str(spec.get("subtitle") or "")
+        audio = document_narration(spec, page_count)
+        fields = {"thickness_mm": payload.get("thickness_mm"), "source_text": str(payload.get("text") or "")[:4000]}
+        try:
+            diagram = diagram_from_dict(
+                self._document_payload(
+                    spec,
+                    paper,
+                    page_index,
+                    pages=page_count,
+                    title=title,
+                    subtitle=subtitle,
+                    fields=fields,
+                    audio=audio,
+                )
+            )
+            layout = build_layout(diagram)
+            svg = layout_to_svg(layout)
+        except (DocumentError, ValueError) as error:
+            raise ValueError(f"排版失败：{error}") from error
+        warnings = [
+            *list(spec.get("warnings") or []),
+            *paper_notes,
+            *list(result.warnings),
+            *list(layout.warnings),
+        ]
+        return {
+            "ok": True,
+            "title": title,
+            "subtitle": subtitle,
+            "paper": paper,
+            "pages": page_count,
+            "page_index": page_index + 1,
+            "page": result.pages[page_index].to_dict(),
+            "stats": result.stats(),
+            "figures": _document_figure_summary(result),
+            "blocks": spec.get("blocks") or [],
+            "document": spec,
+            "document_text": document_plain_text(spec),
+            "cleaning": spec.get("cleaning") or {},
+            "warnings": warnings,
+            "notes": paper_notes,
+            "svg": svg,
+        }
+
+    def _analyze_document(
+        self,
+        payload: dict[str, Any],
+        draft_id: str,
+        files: list[dict[str, Any]],
+        *,
+        route: dict[str, Any] | None = None,
+        selection: dict[str, Any] | None = None,
+    ) -> Draft:
+        selection = selection or {}
+        text = str(
+            payload.get("text")
+            or payload.get("description")
+            or payload.get("prompt")
+            or payload.get("request")
+            or ""
+        ).strip()
+        fields: dict[str, Any] = {
+            "source_text": text[:4000],
+            "output_mode": "tactile_plate",
+            "paper": payload.get("paper") or "",
+            "thickness_mm": payload.get("thickness_mm"),
+        }
+        notes: list[str] = []
+        questions: list[str] = []
+        try:
+            spec = _document_spec(payload)
+            paper, result, paper_notes = estimate_paper(spec, str(payload.get("paper") or ""))
+        except DocumentError as error:
+            fields["document"] = None
+            return Draft(
+                id=draft_id,
+                subject="document",
+                output_mode="tactile_plate",
+                confidence=0.3,
+                ready=False,
+                fields=fields,
+                questions=[str(error), "请粘贴需要打印的正文，或上传含文字的 PDF/DOCX/TXT。"],
+                notes=["盲文文档引擎只做确定性排版；没有正文时不会生成空板。"],
+                files=files,
+            )
+
+        page_count = len(result.pages)
+        if page_count > MAX_DOCUMENT_PAGES:
+            fields["document"] = spec
+            return Draft(
+                id=draft_id,
+                subject="document",
+                output_mode="tactile_plate",
+                confidence=0.5,
+                ready=False,
+                fields=fields,
+                questions=[
+                    f"排版后共 {page_count} 页，超过单次 {MAX_DOCUMENT_PAGES} 页上限。",
+                    "请按章节拆分文件，或先用 A3 试排；拆分后再逐份打印。",
+                ],
+                notes=notes,
+                files=files,
+            )
+
+        title = str(spec.get("title") or "盲文文档")
+        subtitle = str(spec.get("subtitle") or "")
+        audio = document_narration(spec, page_count)
+        warnings = [*list(spec.get("warnings") or []), *paper_notes, *list(result.warnings)]
+        cleaning = spec.get("cleaning") or {}
+        substitutions = cleaning.get("substitutions") or {}
+        dropped = cleaning.get("dropped") or {}
+        if substitutions:
+            preview = "，".join(f"“{key}”×{count}" for key, count in list(substitutions.items())[:6])
+            more = " 等" if len(substitutions) > 6 else ""
+            notes.append(f"已按盲文表做确定性改写：{preview}{more}。")
+        if dropped:
+            sample = "".join(list(dropped)[:8])
+            notes.append(
+                f"有 {sum(dropped.values())} 个字符不在盲文表内，已移除（如：{sample}）；这些字符不会出现在板上。"
+            )
+        if spec.get("title_from_first_line"):
+            notes.append(f"已把首行“{title}”用作标题，页眉在每页重复。")
+        notes.append(
+            f"已排成 {paper} {page_count} 页；每行 {result.cells_per_line} 方，行距 {result.line_pitch_mm:.1f} mm，"
+            "非标题段落首行缩进 2 方，段间留一行空白。"
+        )
+        figure_count = int(result.stats().get("figures") or 0)
+        if figure_count:
+            notes.append(
+                f"已把 {figure_count} 张触觉图形排在正文的“图”标记处：图形整块排入、不跨页，"
+                "图元点径和线宽不随版面缩放，图下方有一行盲文图号说明。"
+            )
+        else:
+            notes.append("正文里没有图形；如需把电路、几何或场景图排进同一张板，请在正文插入“[[图]]”标记并选择图形。")
+        notes.append("每一页都是独立板材，带页眉横线、页码、品牌和右下角二维码预留区；标题与页脚不占正文行。")
+        for warning in warnings[:6]:
+            notes.append(f"排版提示：{warning}")
+
+        svg = ""
+        try:
+            diagram = diagram_from_dict(
+                self._document_payload(
+                    spec,
+                    paper,
+                    0,
+                    pages=page_count,
+                    title=title,
+                    subtitle=subtitle,
+                    fields=fields,
+                    audio=audio,
+                )
+            )
+            layout = build_layout(diagram)
+            svg = layout_to_svg(layout)
+            for warning in layout.warnings:
+                if warning not in warnings:
+                    warnings.append(warning)
+        except (DocumentError, ValueError) as error:
+            warnings.append(f"预览排版失败：{error}")
+            notes.append("预览排版失败，但草稿已保存；请在生成时检查错误信息。")
+
+        questions.append("请核对正文、题号和选项；确认无误后再生成逐页 STL。")
+        questions.append("盲文点径和行距不随正文缩放；需要更疏的版面请换 A4/A3，或拆分文件。")
+        fields.update(
+            {
+                "title": title,
+                "subtitle": subtitle,
+                "document": spec,
+                "document_text": document_plain_text(spec),
+                "document_stats": result.stats(),
+                "document_pages": [page.to_dict() for page in result.pages],
+                "document_figures": _document_figure_summary(result),
+                "document_cleaning": cleaning,
+                "document_warnings": warnings,
+                "document_svg": svg,
+            }
+        )
+        return Draft(
+            id=draft_id,
+            subject="document",
+            output_mode="tactile_plate",
+            confidence=0.9,
+            ready=True,
+            fields=fields,
+            questions=questions,
+            notes=notes,
+            files=files,
+        )
+
     def edit_scene(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Apply a semantic operation or a natural-language edit to a circuit."""
         try:
@@ -2601,6 +3049,8 @@ class TouchLearnAgent:
                 artifacts, metadata = self._build_mesh(job_dir, draft_dir, fields, output_mode, report_progress)
             elif subject == "scene":
                 artifacts, metadata = self._build_scene(job_dir, fields, report_progress)
+            elif subject == "document":
+                artifacts, metadata = self._build_document(job_dir, fields, report_progress)
             elif subject == "model3d":
                 artifacts, metadata = self._build_model3d(job_dir, fields, report_progress)
             elif subject == "reconstruct":
@@ -2971,6 +3421,161 @@ class TouchLearnAgent:
             "print": self._print_settings(
                 "tactile_plate", mesh, paper=paper, thickness_mm=float(payload["constraints"]["base_thickness_mm"])
             ),
+        }
+
+    def _build_document(
+        self,
+        job_dir: Path,
+        fields: dict[str, Any],
+        progress: Progress,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Typeset a document and write one closed braille plate per page."""
+        progress(8, "整理正文与题号")
+        try:
+            spec = _document_spec(fields)
+            paper, result, paper_notes = estimate_paper(spec, str(fields.get("paper") or ""))
+        except DocumentError as error:
+            raise ValueError(f"文档无法排版：{error}") from error
+        page_count = len(result.pages)
+        if page_count > MAX_DOCUMENT_PAGES:
+            raise ValueError(
+                f"排版后共 {page_count} 页，超过单次 {MAX_DOCUMENT_PAGES} 页上限；请按章节拆分文件后分批打印。"
+            )
+        title = str(spec.get("title") or "盲文文档")
+        subtitle = str(spec.get("subtitle") or "")
+        audio = document_narration(spec, page_count)
+        warnings = [*list(spec.get("warnings") or []), *paper_notes, *list(result.warnings)]
+        _write_json(job_dir / "document.json", {
+            "version": spec.get("version"),
+            "title": title,
+            "subtitle": subtitle,
+            "paper": paper,
+            "page_count": page_count,
+            "stats": result.stats(),
+            "figures": _document_figure_summary(result),
+            "blocks": spec.get("blocks") or [],
+            "cleaning": spec.get("cleaning") or {},
+            "warnings": warnings,
+            "source": spec.get("source") or "",
+        })
+
+        def name_for(base: str, suffix: str, index: int) -> str:
+            return f"{base}{suffix}" if index == 0 else f"{base}-p{index + 1}{suffix}"
+
+        page_records: list[dict[str, Any]] = []
+        reports: list[ComplianceReport] = []
+        first_mesh: Mesh | None = None
+        first_layout: LayoutResult | None = None
+        for index in range(page_count):
+            progress(18 + int(50 * index / page_count), f"排版第 {index + 1}/{page_count} 页")
+            payload = self._document_payload(
+                spec,
+                paper,
+                index,
+                pages=page_count,
+                title=title,
+                subtitle=subtitle,
+                fields=fields,
+                audio=audio,
+            )
+            diagram = diagram_from_dict(payload)
+            layout = build_layout(diagram)
+            model_name = name_for("model", ".stl", index)
+            preview_name = name_for("preview", ".svg", index)
+            diagram_name = name_for("diagram", ".json", index)
+            map_name = name_for("braille_map", ".md", index)
+            _write_json(job_dir / diagram_name, payload)
+            mesh = build_mesh(layout)
+            write_binary_stl(mesh, job_dir / model_name)
+            write_svg(layout, job_dir / preview_name)
+            write_braille_map(layout, job_dir / map_name)
+            _write_json(
+                job_dir / name_for("decision_trace", ".json", index),
+                layout.trace + [{"stage": "layout", "action": "summary", "decision": layout.summary()}],
+            )
+            report = check_plate(layout, mesh, audio_ready=False)
+            reports.append(report)
+            page_warnings = list(layout.warnings)
+            for warning in page_warnings:
+                if warning not in warnings:
+                    warnings.append(warning)
+            page_records.append(
+                {
+                    "page": index + 1,
+                    "model": model_name,
+                    "preview": preview_name,
+                    "diagram": diagram_name,
+                    "braille_map": map_name,
+                    "line_count": len(result.pages[index].lines),
+                    "lines": [line.to_dict() for line in result.pages[index].lines],
+                    "summary": layout.summary(),
+                    "mesh": mesh.stats(),
+                    "warnings": page_warnings,
+                }
+            )
+            if first_mesh is None:
+                first_mesh = mesh
+                first_layout = layout
+            progress(18 + int(50 * (index + 1) / page_count), f"生成第 {index + 1}/{page_count} 页网格")
+
+        if first_mesh is None or first_layout is None:
+            raise ValueError("文档没有可排版的页面。")
+
+        _write_json(
+            job_dir / "document_pages.json",
+            {
+                "paper": paper,
+                "cells_per_line": result.cells_per_line,
+                "line_pitch_mm": result.line_pitch_mm,
+                "cell_pitch_mm": result.stats().get("cell_pitch_mm"),
+                "pages": page_records,
+            },
+        )
+        if page_count > 1:
+            chunks: list[str] = []
+            for index in range(page_count):
+                map_name = name_for("braille_map", ".md", index)
+                body = (job_dir / map_name).read_text(encoding="utf-8")
+                chunks.append(f"# 第 {index + 1} 页 / 共 {page_count} 页\n\n{body}")
+            (job_dir / "braille_map_all.md").write_text("\n\n".join(chunks), encoding="utf-8")
+
+        report = _merge_reports(reports, paper)
+        print_settings = self._print_settings(
+            "tactile_plate",
+            first_mesh,
+            paper=paper,
+            thickness_mm=_plate_thickness(fields.get("thickness_mm")),
+        )
+        print_settings["pages"] = page_count
+        print_settings["notes"] = (
+            f"{print_settings.get('notes')} 共 {page_count} 页，每页一个 STL；"
+            f"正文行距 {result.line_pitch_mm:.1f} mm、每行 {result.cells_per_line} 方。"
+        )
+        return [], {
+            "mode": "tactile_document",
+            "title": title,
+            "subtitle": subtitle,
+            "audio": audio,
+            "report": report,
+            "report_dict": report.to_dict(),
+            "paper": paper,
+            "canvas": canvas_for(paper),
+            "geometry": {
+                "kind": "braille_document",
+                "document": {
+                    "title": title,
+                    "subtitle": subtitle,
+                    "paper": paper,
+                    "pages": page_count,
+                    "stats": result.stats(),
+                    "cleaning": spec.get("cleaning") or {},
+                },
+                "page_files": page_records,
+                "layout_summary": first_layout.summary(),
+                "mesh": first_mesh.stats(),
+                "warnings": warnings,
+            },
+            "print": print_settings,
         }
 
     def _build_robot_relief(self, job_dir: Path, spec: RobotSpec, fields: dict[str, Any], progress: Progress) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -4225,6 +4830,23 @@ class TouchLearnAgent:
             f"- 备注：{print_info.get('notes')}",
             "",
         ]
+        page_files = (metadata.get("geometry") or {}).get("page_files") or []
+        if page_files:
+            lines.extend(
+                [
+                    "分页盲文板（每页一个独立 STL）",
+                    *[
+                        f"- {item.get('model')}    第 {item.get('page')} 页，{item.get('line_count')} 行；"
+                        f"预览 {item.get('preview')}，逐字对照 {item.get('braille_map')}"
+                        for item in page_files
+                    ],
+                    "- braille_map_all.md  所有页的逐字对照汇总",
+                    "- document.json       正文、清洗记录与分页统计",
+                    "- document_pages.json 每页的行内容与几何摘要",
+                    "读校：按 braille_map.md 逐行核对；每方是声母、韵母或声调符号，不是英文字母。",
+                    "",
+                ]
+            )
         braille = ((metadata.get("geometry") or {}).get("meta") or {}).get("braille") or {}
         if braille:
             lines.extend(

@@ -291,6 +291,21 @@ class SceneSvgTests(unittest.TestCase):
         self.assertNotIn('class="scene-label"', plain)
         self.assertIn('data-block-id="wires"', plain)
 
+    def test_chinese_header_is_braille_not_stroke_font_question_marks(self) -> None:
+        # The 3x5 stroke font is ASCII-only and draws every Han character as a
+        # "?" glyph, so the header used to read like a row of question marks.
+        # The header and footer must instead carry the plate's braille dots.
+        svg = scene_to_svg(compiled_scene(), show_names=False)
+        body = svg.split("?>", 1)[-1]  # drop the XML declaration
+        self.assertNotIn("?", body)
+        self.assertNotIn("TOUCHLEARN", svg)
+        # The title braille is anchored at (37.4, 8.0) and the brand at
+        # (6.5, 197.0), exactly where build_scene_layout places them; the first
+        # dot of each line therefore lands half a dot further in.
+        self.assertIn('cx="38.2" cy="8.8"', svg)
+        self.assertIn('cx="7.3" cy="197.8"', svg)
+        self.assertGreater(svg.count('r="0.8"'), 100)
+
 
 class SceneEditServiceTests(unittest.TestCase):
     def test_preview_defaults_to_the_built_in_circuit(self) -> None:

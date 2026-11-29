@@ -18,7 +18,9 @@ from ..layout import base_plate_polygon
 
 PLATE_WIDTH = 148.0
 PLATE_HEIGHT = 210.0
-SHEET_MARGIN = 10.0
+# Matches build_scene_layout's canvas margin (canvas_for defaults to 6 mm), so
+# the header, the footer and the QR corner sit where the plate will print them.
+SHEET_MARGIN = 6.0
 QR_SIZE = 30.0
 
 COLORS = {
@@ -50,15 +52,74 @@ def _points(points: list[list[float]] | tuple[tuple[float, float], ...]) -> str:
     return " ".join(f"{_fmt(float(x))},{_fmt(float(y))}" for x, y in points)
 
 
-def _fit_text(text: str, max_width: float, preferred: float, minimum: float) -> tuple[str, float]:
-    text = (text or "").strip()
-    height = preferred
-    while height > minimum and font.text_width(text, height) > max_width:
-        height -= 0.2
-    return text, max(round(height, 2), minimum)
+def _plate_field(value: Any, limit: int) -> str:
+    """Keep exactly the characters :func:`build_scene_layout` prints.
+
+    A raised Latin word cannot be read by touch and a character the braille
+    table does not know would be silently mis-encoded, so the plate drops both.
+    The editor applies the same filter instead of drawing what will not print.
+    """
+    from .scene import _plate_text
+
+    return _plate_text(value, limit)
+
+
+def _braille_text(
+    text: str, max_width: float, max_chars: int = 28, *, truncate: bool = True
+) -> str:
+    """Return the braille-safe prefix of ``text`` that fits ``max_width``.
+
+    ``truncate=False`` drops an over-wide line instead of shortening it, which
+    is what ``parametric._footer`` does: a squeezed legend line falls below the
+    readable braille pitch.
+    """
+    kept = [
+        character
+        for character in str(text or "")
+        if character == " " or braille.safe_text(character)
+    ]
+    value = " ".join("".join(kept).split())[:max_chars]
+    if braille.width(value) <= max_width:
+        return value
+    if not truncate:
+        return ""
+    while value and braille.width(value) > max_width:
+        value = value[:-1].rstrip()
+    return value
+
+
+def _braille_svg(text: str, x: float, y: float, color: str) -> str:
+    """Draw one braille line as dots, the same geometry the plate raises."""
+    if not text:
+        return ""
+    try:
+        centers = braille.dot_centers(text, x, y)
+    except Exception:  # an unencodable character must not break the editor
+        return ""
+    radius = braille.dot_diameter(text) / 2.0
+    return "".join(
+        f'<circle cx="{_fmt(cx)}" cy="{_fmt(cy)}" r="{_fmt(radius)}" fill="{color}"/>'
+        for cx, cy in centers
+    )
+
+
+def _svg_text(text: str, x: float, y: float, height: float, color: str) -> str:
+    """Browser-font fallback for a string the 3x5 stroke font cannot draw."""
+    return (
+        f'<text x="{_fmt(x)}" y="{_fmt(y + height)}" '
+        f'font-family="system-ui, sans-serif" font-size="{_fmt(round(height, 3))}" '
+        f'fill="{color}">{escape(text)}</text>'
+    )
 
 
 def _text(text: str, x: float, y: float, height: float, color: str) -> str:
+    text = text or ""
+    # The stroke font is ASCII-only and falls back to a question-mark glyph for
+    # anything else.  Chinese already travels as braille in the header and the
+    # footer; should one slip through here, draw it with the browser font rather
+    # than print a row of "?".
+    if any(ord(character) > 127 for character in text):
+        return _svg_text(text, x, y, height, color)
     width = font.stroke_width(height)
     strokes = font.text_strokes(text, x, y, height)
     if not strokes:
@@ -299,16 +360,32 @@ def scene_to_svg(scene: dict[str, Any], *, show_names: bool = False) -> str:
         f'height="{_fmt(height)}" fill="none" stroke="{COLORS["content"]}" stroke-width="0.4" stroke-dasharray="3 3"/>'
     )
 
-    title = str(scene.get("title") or "")
-    if title:
-        fitted, size = _fit_text(title, PLATE_WIDTH - 2 * SHEET_MARGIN - 4.0, 5.4, 4.2)
-        title_x = (PLATE_WIDTH - font.text_width(fitted, size)) / 2.0
-        parts.append(_text(fitted, title_x, 8.5, size, COLORS["title"]))
-    subtitle = str(scene.get("subtitle") or "")
-    if subtitle:
-        fitted, size = _fit_text(subtitle, PLATE_WIDTH - 2 * SHEET_MARGIN - 8.0, 3.4, 2.8)
-        subtitle_x = (PLATE_WIDTH - font.text_width(fitted, size)) / 2.0
-        parts.append(_text(fitted, subtitle_x, 17.4, size, COLORS["subtitle"]))
+    # Header mirrors build_scene_layout: the Chinese title and subtitle are
+    # braille, not a Latin stroke font.  build_scene_layout uses title_zh for
+    # the raised heading and never prints the English title, so drawing
+    # "ELECTRIC CIRCUIT" here would promise ink the plate does not carry.
+    title_zh = _plate_field(scene.get("title_zh") or scene.get("title") or "触觉示意图", 10)
+    title_line = _braille_text(title_zh, PLATE_WIDTH - 2 * SHEET_MARGIN, max_chars=10)
+    if title_line:
+        parts.append(
+            _braille_svg(
+                title_line,
+                (PLATE_WIDTH - braille.width(title_line)) / 2.0,
+                SHEET_MARGIN + 2.0,
+                COLORS["title"],
+            )
+        )
+    subtitle_zh = _plate_field(scene.get("subtitle"), 16)
+    subtitle_line = _braille_text(subtitle_zh, PLATE_WIDTH - 2 * SHEET_MARGIN - 4.0, max_chars=10)
+    if subtitle_line:
+        parts.append(
+            _braille_svg(
+                subtitle_line,
+                (PLATE_WIDTH - braille.width(subtitle_line)) / 2.0,
+                SHEET_MARGIN + 11.5,
+                COLORS["subtitle"],
+            )
+        )
 
     for index, block in enumerate(scene.get("blocks") or [], start=1):
         parts.append(
@@ -328,13 +405,38 @@ def scene_to_svg(scene: dict[str, Any], *, show_names: bool = False) -> str:
         f'width="{_fmt(QR_SIZE - 1.0)}" height="{_fmt(QR_SIZE - 1.0)}" fill="none" '
         f'stroke="{COLORS["qr"]}" stroke-width="0.6" stroke-dasharray="3 3"/>'
     )
-    parts.append(_text("TOUCHLEARN", SHEET_MARGIN, PLATE_HEIGHT - SHEET_MARGIN - 4.5, 4.0, COLORS["subtitle"]))
+    # Footer mirrors parametric._footer: the brand and each legend line are
+    # braille stacked above the brand, and a line wider than the space left of
+    # the QR corner is skipped instead of squeezed below the braille pitch.
+    footer_x = SHEET_MARGIN + 0.5
+    available = max(qr_left - footer_x - 1.0, 20.0)
+    brand = _braille_text("触摸学习", available, max_chars=6)
+    if brand:
+        parts.append(
+            _braille_svg(brand, footer_x, PLATE_HEIGHT - SHEET_MARGIN - 7.0, COLORS["subtitle"])
+        )
     footer_lines = list(scene.get("footer_lines") or [])
     if scene.get("scale_note") and scene["scale_note"] not in footer_lines:
         footer_lines.insert(0, scene["scale_note"])
-    for text, baseline in zip(footer_lines[:2], (PLATE_HEIGHT - SHEET_MARGIN - 12.0, PLATE_HEIGHT - SHEET_MARGIN - 19.0)):
-        fitted, size = _fit_text(str(text), max(qr_left - SHEET_MARGIN, 20.0), 3.2, 2.6)
-        parts.append(_text(fitted, SHEET_MARGIN, baseline, size, COLORS["subtitle"]))
+    valid = [
+        line
+        for line in (
+            _braille_text(_plate_field(str(text), 28), available, truncate=False)
+            for text in footer_lines[:3]
+        )
+        if line
+    ]
+    step = braille.height("中") + 1.8
+    baseline = PLATE_HEIGHT - SHEET_MARGIN - 15.5
+    for index, line in enumerate(valid):
+        parts.append(
+            _braille_svg(
+                line,
+                footer_x,
+                baseline - (len(valid) - 1 - index) * step,
+                COLORS["subtitle"],
+            )
+        )
 
     parts.append("</svg>")
     return "\n".join(parts) + "\n"

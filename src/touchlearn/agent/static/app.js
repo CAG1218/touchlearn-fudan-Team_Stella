@@ -1386,6 +1386,17 @@
   /* ------------------------------------------------------------------ */
 
   function draftIntro(draft) {
+    // Follow-ups edit the previous draft.  Saying what was carried over makes
+    // the retained context visible instead of looking like a fresh guess.
+    const context = (draft.fields && draft.fields.context) || {};
+    const carried = Array.isArray(context.carried_fields) ? context.carried_fields.filter(Boolean) : [];
+    const body = draftIntroBody(draft);
+    if (!carried.length) return body;
+    const shown = carried.slice(0, 4).join("；");
+    return `${body}（本轮在上一张草稿上继续：${shown}。）`;
+  }
+
+  function draftIntroBody(draft) {
     if (draft.subject === "function") {
       return draft.ready
         ? "我识别到这是一张函数图像。解析式和视窗已经填好，关键点由确定性几何引擎计算；请核对后再生成。"

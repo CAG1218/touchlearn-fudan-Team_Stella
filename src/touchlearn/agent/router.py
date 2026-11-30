@@ -243,6 +243,9 @@ CLASSIFY_PROMPT = """请判断用户请求最适合的处理路径。
 是否已有机械臂参数：{spec}
 是否已有三维文件：{mesh}
 
+已确定的信息（上一轮草稿里已经定下来的内容，不要再问）：
+{known}
+
 只输出 JSON：
 {{"subject":"function|robot|mesh|scene|document|unsupported","confidence":0.0,"reason":"一句中文理由","questions":["需要用户确认的问题"],"notes":["给用户的说明"]}}
 规则：
@@ -252,6 +255,8 @@ CLASSIFY_PROMPT = """请判断用户请求最适合的处理路径。
 4. 用户要求“打印/排版一页文字”、盲文试卷、课文或讲义时选 document；纯文字正文不要选 scene。
 5. 只有确实无法转成线条/形状/文字/盲文的请求才选 unsupported。
 6. 不要声称你看到了附件内容；你只能根据文件名和用户文字判断。
+7. questions 只列真正阻塞生成的信息，最多 2 条；“已确定的信息”里已经有的内容不要再问，也不要换个说法重复问。没有阻塞信息时 questions 留空数组。
+8. 用户这句话如果是在承接上一轮（例如只改定义域、标题、厚度），先用“已确定的信息”补全意图，不要因为句子短就当成新需求。
 """
 
 
@@ -265,6 +270,7 @@ def _llm_classify(
     has_mesh: bool,
     model: str | None = None,
     effort: str | None = None,
+    known: str = "",
 ) -> RouteDecision | None:
     status = llm_status()
     if not status.get("configured"):
@@ -275,6 +281,7 @@ def _llm_classify(
         expression="是" if has_expression else "否",
         spec="是" if has_spec else "否",
         mesh="是" if has_mesh else "否",
+        known=(known or "").strip()[:600] or "（暂无，这是第一轮）",
     )
     result = chat_json(
         CLASSIFY_SYSTEM,
@@ -307,7 +314,9 @@ def _llm_classify(
         confidence = max(0.0, min(1.0, float(result.data.get("confidence", 0.5))))
     except (TypeError, ValueError):
         confidence = 0.5
-    questions = [str(item).strip()[:180] for item in (result.data.get("questions") or []) if isinstance(item, str) and item.strip()][:5]
+    # The panel above the build button must stay a list of real blockers, so
+    # the model's questions are capped instead of appended without limit.
+    questions = [str(item).strip()[:180] for item in (result.data.get("questions") or []) if isinstance(item, str) and item.strip()][:2]
     notes = [str(item).strip()[:180] for item in (result.data.get("notes") or []) if isinstance(item, str) and item.strip()][:5]
     if retried:
         notes.insert(0, "高思考强度占满了输出预算，已自动降低强度重试。")
@@ -428,6 +437,7 @@ def classify_request(
     model: str | None = None,
     effort: str | None = None,
     vision_model: str | None = None,
+    known: str = "",
 ) -> RouteDecision:
     heuristic = _heuristic(
         text,
@@ -451,6 +461,7 @@ def classify_request(
         has_mesh=has_mesh,
         model=selected_model,
         effort=effort,
+        known=known,
     )
     if model is None:
         return heuristic
@@ -481,6 +492,9 @@ FUNCTION_PROMPT = """从下面的需求中提取一个单变量函数。
 用户需求：
 {text}
 
+已确定的信息（用户已经给出，不要重复询问）：
+{known}
+
 输出 JSON：
 {{"expression":"用 x 表示的单变量表达式，^ 表示幂，函数名限 sin/cos/tan/sqrt/log/abs/exp/ln","x_min":可选数字,"x_max":可选数字,"notes":["依据"],"questions":["需要确认的问题"],"confidence":0.0}}
 
@@ -489,6 +503,7 @@ FUNCTION_PROMPT = """从下面的需求中提取一个单变量函数。
 2. 不确定的系数不要编造；表达式留空。
 3. 如果用户给了定义域，填入 x_min/x_max；否则省略。
 4. 不要输出 y_min/y_max，纵轴由几何引擎自动计算。
+5. “已确定的信息”里已经有的解析式或范围不要再问；questions 只列真正阻塞提取的问题，最多 2 条，没有就留空数组。
 """
 
 
@@ -526,6 +541,7 @@ def extract_function(
     model: str | None = None,
     effort: str | None = None,
     vision_model: str | None = None,
+    known: str = "",
 ) -> dict[str, Any]:
     """Return a candidate expression and optional domain; never a final draft."""
     heuristic = _heuristic_function(text)
@@ -545,7 +561,10 @@ def extract_function(
         result.pop("source", None)
         return result
 
-    prompt = FUNCTION_PROMPT.format(text=text[:3000])
+    prompt = FUNCTION_PROMPT.format(
+        text=text[:3000],
+        known=(known or "").strip()[:600] or "（暂无）",
+    )
     selected_model = (vision_model or model) if images else model
     result = chat_json(
         FUNCTION_SYSTEM,

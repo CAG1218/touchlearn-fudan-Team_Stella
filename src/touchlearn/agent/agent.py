@@ -21,6 +21,7 @@ import re
 import shutil
 import sys
 import traceback
+import unicodedata
 import uuid
 import wave
 from dataclasses import dataclass, field
@@ -647,6 +648,13 @@ _FOLLOW_UP_HINTS = (
     "去掉",
     "加一个",
     "换成另一个部件",
+    "标出",
+    "标注",
+    "显示",
+    "保留",
+    "只留",
+    "改成",
+    "改为",
 )
 _MULTIVIEW_HINTS = (
     "三视图",
@@ -662,9 +670,338 @@ _MULTIVIEW_HINTS = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Follow-up turns and confirmation hygiene
+# ---------------------------------------------------------------------------
+#
+# A chat turn carries only the delta ("定义域改为（-2，4）").  The previous
+# draft already holds everything else, so the delta is applied to it instead of
+# being re-parsed as a brand-new request.  Everything here is deterministic:
+# numbers come from the sentence, never from a model that never saw the board.
+
+def _normalise_edit_text(text: str) -> str:
+    """Fold full-width digits, commas and parentheses so one regex fits all."""
+    return unicodedata.normalize("NFKC", str(text or "")).strip()
+
+
+_RANGE_SEP = r"(?:[,，、]|~|～|至|到)"
+# Bracket type carries meaning: "[a, b]" is closed, "(a, b)" is open.  Capturing
+# it lets the draft record what the sentence already said instead of asking.
+_DOMAIN_EDIT_RE = re.compile(
+    rf"(?:定义域|x\s*(?:轴)?\s*(?:的)?\s*(?:显示)?(?:范围|区间)|横轴\s*(?:范围|区间))"
+    rf"\s*(?:改为|改成|调整为|设为|变成|取|是|:|：)?\s*"
+    rf"([\[(]?)\s*(-?\d+(?:\.\d+)?)\s*{_RANGE_SEP}\s*(-?\d+(?:\.\d+)?)\s*([\])]?)"
+)
+_Y_EDIT_RE = re.compile(
+    rf"(?:y\s*(?:轴)?\s*(?:的)?\s*(?:显示)?(?:范围|区间)|纵轴\s*(?:范围|区间)|值域)"
+    rf"\s*(?:改为|改成|调整为|设为|变成|取|是|:|：)?\s*"
+    rf"([\[(]?)\s*(-?\d+(?:\.\d+)?)\s*{_RANGE_SEP}\s*(-?\d+(?:\.\d+)?)\s*([\])]?)"
+)
+_TITLE_EDIT_RE = re.compile(
+    r"(?:标题|题目|名字)\s*(?:改为|改成|换成|设为|叫)\s*[「『\"“']?([^」』\"”'，。;；\n]{1,12})"
+)
+_THICKNESS_EDIT_RE = re.compile(r"厚度\s*(?:改为|改成|调整为|设为)?\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?")
+
+
+_PAPER_EDIT_RE = re.compile(
+    r"(?:换成|改成|改为|改用|换|用|要|排成|打印成)\s*"
+    r"(?:A5|A4|A3|B5|B4|16K|16开|自定义|CUSTOM)",
+    re.IGNORECASE,
+)
+
+
+_PAPER_EDIT_BLOCKERS = re.compile(
+    r"(电路|场景|示意|流程图|结构图|文档|盲文|课文|试卷|讲义|练习题|机械臂|机器人|函数|解析式|照片|模型)"
+)
+
+
+def _looks_like_paper_edit(text: str) -> bool:
+    """True for "换成 A4 纸", false for "画一个 A4 大小的电路图"."""
+    value = _normalise_edit_text(text)
+    if not _PAPER_EDIT_RE.search(value) or _PAPER_EDIT_BLOCKERS.search(value):
+        return False
+    try:
+        return bool(parse_paper(value))
+    except ValueError:
+        return False
+
+
+def _looks_like_parameter_edit(text: str) -> bool:
+    """True when the sentence only changes a value of the current board."""
+    value = _normalise_edit_text(text)
+    if not value:
+        return False
+    return bool(
+        _DOMAIN_EDIT_RE.search(value)
+        or _Y_EDIT_RE.search(value)
+        or _TITLE_EDIT_RE.search(value)
+        or _THICKNESS_EDIT_RE.search(value)
+        or _looks_like_paper_edit(value)
+    )
+
+
+def _looks_like_edit_delta(text: str) -> bool:
+    """Short sentences that continue the previous board even without a verb."""
+    value = _normalise_edit_text(text)
+    return bool(value) and (len(value) <= 24 or _looks_like_parameter_edit(value))
+
+
+def _interval_marks_from_text(text: str) -> dict[str, bool] | None:
+    """Read the bracket type of an explicit interval in the sentence."""
+    value = _normalise_edit_text(text)
+    match = _DOMAIN_EDIT_RE.search(value) or _Y_EDIT_RE.search(value)
+    if not match:
+        return None
+    if match.group(1) != "(" and match.group(4) != ")":
+        return None
+    return {"open_min": match.group(1) == "(", "open_max": match.group(4) == ")"}
+
+
+def _looks_like_new_expression(text: str) -> bool:
+    """Detect a new formula so a follow-up never overwrites it."""
+    value = (text or "").strip()
+    if not value:
+        return False
+    if re.search(r"(?:y|f\s*\(\s*x\s*\))\s*=", value, re.IGNORECASE):
+        return True
+    try:
+        parse_expression(value)
+        return True
+    except ExpressionError:
+        return False
+
+
+def _carry_previous_inputs(
+    payload: dict[str, Any],
+    subject: str,
+    previous_fields: dict[str, Any],
+) -> list[str]:
+    """Fill unset payload keys from the previous draft of the same subject."""
+    carried: list[str] = []
+    if subject == "function":
+        if not str(payload.get("expression") or "").strip():
+            expression = str(previous_fields.get("expression") or "").strip()
+            if expression:
+                payload["expression"] = expression
+                carried.append(f"沿用上一轮解析式 {expression}")
+        # A manual window is a decision the user already made; an automatic one
+        # is recomputed so a changed expression cannot inherit a stale frame.
+        if previous_fields.get("x_source") == "manual" and payload.get("x_min") is None:
+            for key in ("x_min", "x_max"):
+                value = previous_fields.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    payload[key] = value
+            carried.append("沿用上一轮手动 x 范围")
+        if previous_fields.get("y_source") == "manual" and payload.get("y_min") is None:
+            for key in ("y_min", "y_max"):
+                value = previous_fields.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    payload[key] = value
+            carried.append("沿用上一轮手动 y 范围")
+        if isinstance(previous_fields.get("interval_marks"), dict) and not payload.get("interval_marks"):
+            payload["interval_marks"] = previous_fields["interval_marks"]
+    elif subject == "document":
+        document = previous_fields.get("document")
+        if isinstance(document, dict) and not payload.get("document") and not payload.get("document_text"):
+            payload["document"] = document
+            carried.append("沿用上一轮文档版面")
+        for key in ("title", "subtitle"):
+            if not str(payload.get(key) or "").strip() and str(previous_fields.get(key) or "").strip():
+                payload[key] = previous_fields[key]
+    elif subject == "scene":
+        for key in ("template", "scene", "circuit"):
+            if not payload.get(key) and previous_fields.get(key):
+                payload[key] = previous_fields[key]
+                carried.append(f"沿用上一轮场景（{key}）")
+    elif subject == "robot":
+        if not payload.get("spec") and isinstance(previous_fields.get("spec"), dict):
+            payload["spec"] = previous_fields["spec"]
+            carried.append("沿用上一轮机械臂参数")
+        if not str(payload.get("description") or "").strip() and str(previous_fields.get("description") or "").strip():
+            payload["description"] = previous_fields["description"]
+    return carried
+
+
+def _document_title_override(payload: dict[str, Any], title: str) -> bool:
+    """Write a title into the inherited document spec, not just the fallback."""
+    document = payload.get("document")
+    if isinstance(document, dict):
+        document["title"] = title
+        return True
+    return False
+
+
+def _apply_follow_up_edits(text: str, subject: str, payload: dict[str, Any]) -> list[str]:
+    """Apply the deterministic part of a follow-up sentence to the payload."""
+    value = _normalise_edit_text(text)
+    changes: list[str] = []
+    if not value:
+        return changes
+
+    if subject == "function":
+        match = _DOMAIN_EDIT_RE.search(value)
+        if match:
+            open_min = match.group(1) == "("
+            x_min, x_max = float(match.group(2)), float(match.group(3))
+            open_max = match.group(4) == ")"
+            if x_max > x_min:
+                payload["x_min"], payload["x_max"] = x_min, x_max
+                payload["auto_window"] = False
+                if open_min or open_max:
+                    payload["interval_marks"] = {"open_min": open_min, "open_max": open_max}
+                changes.append(f"x 范围改为 [{_number(x_min)}, {_number(x_max)}]")
+        match = _Y_EDIT_RE.search(value)
+        if match:
+            open_min = match.group(1) == "("
+            y_min, y_max = float(match.group(2)), float(match.group(3))
+            open_max = match.group(4) == ")"
+            if y_max > y_min:
+                payload["y_min"], payload["y_max"] = y_min, y_max
+                payload["auto_window"] = False
+                if open_min or open_max:
+                    payload["interval_marks"] = {"open_min": open_min, "open_max": open_max}
+                changes.append(f"y 范围改为 [{_number(y_min)}, {_number(y_max)}]")
+
+        marks = payload.get("interval_marks")
+        if isinstance(marks, dict) and (marks.get("open_min") or marks.get("open_max")):
+            sides = [name for key, name in (("open_min", "左端"), ("open_max", "右端")) if marks.get(key)]
+            changes.append(
+                f"按开区间处理（{'、'.join(sides)}开）；当前版本端点不绘制空心标记，"
+                "如需强调可写进标题盲文"
+            )
+
+    match = _TITLE_EDIT_RE.search(value)
+    if match:
+        title = match.group(1).strip()
+        if title:
+            _document_title_override(payload, title)
+            payload["title"] = title
+            changes.append(f"标题改为「{title}」")
+
+    match = _THICKNESS_EDIT_RE.search(value)
+    if match:
+        thickness = float(match.group(1))
+        if 1.0 <= thickness <= 2.0:
+            payload["thickness_mm"] = thickness
+            changes.append(f"板材厚度改为 {_number(thickness)} mm")
+
+    try:
+        paper = parse_paper(value)
+    except ValueError:
+        paper = ""
+    current = str(payload.get("paper") or "").strip()
+    if paper and paper != current:
+        payload["paper"] = paper
+        changes.append(f"纸张改为 {paper}")
+    return changes
+
+
+# Confirmations must be blockers only.  Anything already decided is noise and
+# hides the one question that actually matters.
+_QA_STANDARD_RE = re.compile(r"(GF\s*0019|GB/T\s*18028)")
+_QA_INFORMATIONAL_RE = re.compile(r"(自动视窗|自动计算|会重新计算|建议交付前|请核对后再生成)")
+_QA_SIZE_RE = re.compile(r"(多大|尺寸|纸张|板材|A[3-5]|B[45]|16\s*开)")
+_QA_THICKNESS_RE = re.compile(r"(厚度|多厚|1\s*[-–~]\s*2\s*mm)")
+_QA_DOMAIN_RE = re.compile(r"(定义域|x\s*(?:的)?(?:显示)?范围|视窗|区间)")
+_QA_ENDPOINT_RE = re.compile(r"(空心点|端点.{0,8}(?:开|闭)|开闭)")
+# "是否需要…" is a preference, not a missing key.  On a draft that is already
+# buildable it is advice, so it belongs with the notes instead of the panel.
+_QA_OPTIONAL_RE = re.compile(r"(是否需要|要不要|需不需要|能否)")
+_QA_HARD_RE = re.compile(r"(必须|无法|错误|不一致|不能|请填写|请提供|请补充)")
+_QA_EXPRESSION_RE = re.compile(
+    r"(?:提供|补充|填写|缺少|没有|留空|为空|确认|核对).{0,10}解析式"
+    r"|解析式.{0,6}(?:留空|为空)"
+    r"|请核对.{0,8}(?:系数|振幅|周期)"
+)
+_QA_MODE_RE = re.compile(r"(输出形态|三维立体|浮雕示意)")
+_QA_IMAGE_RE = re.compile(r"(照片|图片|上传.{0,4}图)")
+
+
+def _prune_questions(draft: Draft, payload: dict[str, Any]) -> list[str]:
+    """Drop questions whose answer is already on the draft.
+
+    The list is shown as "需要你确认" right above the build button, so a
+    question about a value the user just picked reads as if the agent ignored
+    them.  Informational lines move to ``notes`` instead of being deleted.
+    """
+    fields = draft.fields if isinstance(draft.fields, dict) else {}
+    has_paper = bool(str(payload.get("paper") or "").strip() or str(fields.get("paper") or "").strip())
+    has_thickness = payload.get("thickness_mm") is not None or fields.get("thickness_mm") is not None
+    has_expression = bool(str(fields.get("expression") or "").strip())
+    has_domain = "x_min" in fields or bool(fields.get("auto_window"))
+    has_images = any(
+        str(item.get("extension") or "").lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+        for item in (draft.files or [])
+        if isinstance(item, dict)
+    )
+    kept: list[str] = []
+    for raw in draft.questions or []:
+        item = str(raw or "").strip()
+        if not item or item in kept:
+            continue
+        if _QA_STANDARD_RE.search(item) or _QA_INFORMATIONAL_RE.search(item):
+            if item not in draft.notes:
+                draft.notes.append(item)
+            continue
+        if has_paper and _QA_SIZE_RE.search(item):
+            continue
+        if has_thickness and _QA_THICKNESS_RE.search(item):
+            continue
+        if draft.subject == "function" and has_domain and _QA_DOMAIN_RE.search(item):
+            continue
+        if has_expression and _QA_EXPRESSION_RE.search(item):
+            continue
+        if draft.output_mode and _QA_MODE_RE.search(item):
+            continue
+        # Only the plate/robot/document routes ask for a photo that is simply
+        # missing.  A reconstruction blocker ("这张拼图拆不开，请拆成 2-4 张")
+        # mentions photos too but is the reason the build cannot start, so it
+        # must survive.
+        if has_images and draft.subject in {"scene", "robot", "document"} and _QA_IMAGE_RE.search(item):
+            continue
+        if isinstance(fields.get("interval_marks"), dict) and _QA_ENDPOINT_RE.search(item):
+            note = "已按你给出的开区间取视窗；当前版本两端不额外绘制空心标记，如需强调可写进标题盲文。"
+            if note not in draft.notes:
+                draft.notes.append(note)
+            continue
+        if draft.ready and _QA_OPTIONAL_RE.search(item) and not _QA_HARD_RE.search(item):
+            if item not in draft.notes:
+                draft.notes.append(item)
+            continue
+        kept.append(item)
+    return kept
+
+
+def _known_state(payload: dict[str, Any], previous_fields: dict[str, Any] | None = None) -> str:
+    """One-line summary of decisions already made, for the router prompt."""
+    previous_fields = previous_fields or {}
+    items: list[str] = []
+    paper = str(payload.get("paper") or "").strip()
+    if paper:
+        thickness = payload.get("thickness_mm")
+        items.append(f"板材已选 {paper}" + (f"（厚 {_number(float(thickness))} mm）" if isinstance(thickness, (int, float)) else ""))
+    expression = str(payload.get("expression") or previous_fields.get("expression") or "").strip()
+    if expression:
+        items.append(f"函数解析式 {expression}")
+    x_min, x_max = payload.get("x_min"), payload.get("x_max")
+    if isinstance(x_min, (int, float)) and isinstance(x_max, (int, float)):
+        items.append(f"x 范围 [{_number(float(x_min))}, {_number(float(x_max))}]")
+    elif payload.get("auto_window") or previous_fields.get("auto_window"):
+        items.append("视窗自动计算")
+    title = str(payload.get("title") or "").strip()
+    if title:
+        items.append(f"标题「{title}」")
+    return "；".join(items)
+
+
+
 def _looks_like_new_subject(text: str) -> bool:
     value = (text or "").strip()
-    return bool(value) and any(hint in value for hint in _NEW_SUBJECT_HINTS)
+    if not value or not any(hint in value for hint in _NEW_SUBJECT_HINTS):
+        return False
+    # "换成 A4 纸" / "换成 2 mm 厚" 换的是参数，不是对象。  把参数修改误判为
+    # 新主题会切断历史上下文，正是承接句被当成新需求的原因之一。
+    return not _looks_like_parameter_edit(value)
 
 
 def _looks_like_follow_up(text: str) -> bool:
@@ -923,6 +1260,9 @@ class TouchLearnAgent:
             "unsupported",
         }:
             raise ValueError(f"unsupported subject: {subject}")
+        # An explicit subject from the client is authoritative; only an "auto"
+        # turn may be re-routed by follow-up context.
+        requested_subject = subject
         generation_modes = _generation_modes(payload)
         wants_tactile = "tactile" in generation_modes
         wants_model3d = "model3d" in generation_modes
@@ -1050,11 +1390,28 @@ class TouchLearnAgent:
         # A paper choice may come from the composer chip or from the sentence
         # itself ("换成 A4 纸").  Normalise it once so every build path sees the
         # same catalogue name and an unknown value cannot reach the geometry.
-        paper_choice = parse_paper(payload.get("paper")) or parse_paper(text)
+        explicit_sheet = parse_paper(payload.get("paper")) or parse_paper(text)
+        inherited_paper = ""
+        inherited_thickness: Any = None
+        if previous is not None and not new_subject_request:
+            previous_sheet = (
+                previous[0].get("fields") if isinstance(previous[0].get("fields"), dict) else {}
+            )
+            inherited_paper = str(previous_sheet.get("paper") or "").strip()
+            inherited_thickness = previous_sheet.get("thickness_mm")
+        paper_choice = explicit_sheet or inherited_paper
         payload["paper"] = paper_choice
+        if not explicit_sheet and inherited_paper:
+            # Remember where the sheet came from so the follow-up can say it out
+            # loud instead of silently reusing a size the user cannot see.
+            payload["_sheet_from_previous"] = True
         # The thin-plate option travels with the size chip; validating it here
-        # keeps every build path on the same 1-2 mm contract.
-        payload["thickness_mm"] = _plate_thickness(payload.get("thickness_mm"))
+        # keeps every build path on the same 1-2 mm contract.  A follow-up that
+        # does not restate the thickness keeps the one already chosen.
+        thickness_value = payload.get("thickness_mm")
+        if thickness_value in (None, "") and inherited_thickness not in (None, ""):
+            thickness_value = inherited_thickness
+        payload["thickness_mm"] = _plate_thickness(thickness_value)
 
         # Carry the conversation forward.  The browser sends a compact list of
         # earlier user turns plus the previous draft id; the model sees the
@@ -1102,6 +1459,16 @@ class TouchLearnAgent:
                         str(item) for item in (edited.get("changes") or []) if str(item).strip()
                     ][:4]
                     follow_up_scene = True
+
+        # Everything the board already knows travels into the router prompt, so
+        # the model stops asking about the paper size or the domain the user
+        # set two turns ago.
+        known_fields = (
+            previous[0].get("fields")
+            if previous is not None and isinstance(previous[0].get("fields"), dict)
+            else {}
+        )
+        routing_known = _known_state(payload, known_fields)
 
         route: dict[str, Any] | None = None
         if subject in {"", "auto"}:
@@ -1179,9 +1546,73 @@ class TouchLearnAgent:
                     model=selection.get("model") or None,
                     effort=selection.get("effort") or None,
                     vision_model=selection.get("vision_model") or None,
+                    known=routing_known,
                 )
                 subject = decision.subject
                 route = decision.to_dict()
+
+        # A pure parameter edit belongs to the board it edits, no matter what a
+        # state-blind classifier thinks.  "定义域改为（-2，4）" carries no
+        # subject noun and no formula, so it used to fall through to scene or
+        # unsupported and lose the previous draft entirely.
+        if (
+            requested_subject in {"", "auto"}
+            and previous is not None
+            and not new_subject_request
+            and previous_subject in {"function", "document", "scene", "robot"}
+            and not wants_reconstruct
+            and not wants_model3d
+            and subject != previous_subject
+            and (
+                _looks_like_parameter_edit(text)
+                # A short follow-up the router could only guess at ("标出顶点")
+                # stays on the previous board instead of starting a new one.
+                or (
+                    _looks_like_follow_up(text)
+                    and route is not None
+                    and float(route.get("confidence") or 0.0) < 0.75
+                )
+            )
+        ):
+            subject = previous_subject
+            route = {
+                "subject": subject,
+                "confidence": 0.9,
+                "reason": "这句话在承接上一张板，按上一轮的对象继续处理。",
+                "provider": "follow-up",
+            }
+
+        # The delta of a follow-up lands on the previous draft.  Without this a
+        # sentence like "定义域改为（-2，4）" arrives with no expression and the
+        # function pipeline has to ask for the formula the user just gave.
+        follow_up_notes: list[str] = []
+        previous_fields = known_fields
+        if (
+            previous is not None
+            and not new_subject_request
+            and previous_subject == subject
+            and subject in {"function", "document", "scene", "robot"}
+            and (_looks_like_follow_up(text) or _looks_like_edit_delta(text))
+        ):
+            if subject == "function" and _looks_like_new_expression(text):
+                # A new formula always wins over the inherited one.
+                previous_fields = {}
+            follow_up_notes = _carry_previous_inputs(payload, subject, previous_fields)
+            follow_up_notes += _apply_follow_up_edits(text, subject, payload)
+
+        # The sheet was reused from the previous draft (no chip, no sentence
+        # naming it).  Say so, so the user does not wonder why the size is not
+        # the default anymore.
+        if payload.pop("_sheet_from_previous", False):
+            sheet = str(payload.get("paper") or "").strip()
+            if sheet:
+                thickness = payload.get("thickness_mm")
+                suffix = (
+                    f"（厚 {_number(float(thickness))} mm）"
+                    if isinstance(thickness, (int, float)) and not isinstance(thickness, bool)
+                    else ""
+                )
+                follow_up_notes.append(f"沿用上一轮板材 {sheet}{suffix}")
 
         if subject == "robot" and text and not str(payload.get("description") or "").strip():
             payload["description"] = text
@@ -1259,6 +1690,14 @@ class TouchLearnAgent:
                 if item not in draft.questions:
                     draft.questions.append(item)
 
+        if follow_up_notes:
+            for note in follow_up_notes:
+                if note not in draft.notes:
+                    draft.notes.insert(0, note)
+        # A question about something already decided reads as if the agent
+        # ignored the previous turn; keep only the real blockers.
+        draft.questions = _prune_questions(draft, payload)
+
         if previous is not None or history_turns or carried_images:
             draft.fields["context"] = {
                 "reused_draft_id": str(previous[0].get("id") or reuse_draft_id) if previous else "",
@@ -1266,6 +1705,7 @@ class TouchLearnAgent:
                 "history_turns": len(history_turns),
                 "carried_images": carried_images,
                 "new_subject_request": new_subject_request,
+                "carried_fields": list(follow_up_notes),
                 "context_text": context_text[:2400] if context_turns else "",
             }
         if carried_images:
@@ -1479,6 +1919,7 @@ class TouchLearnAgent:
                     model=selection.get("model") or None,
                     effort=selection.get("effort") or None,
                     vision_model=selection.get("vision_model") or None,
+                    known=_known_state(payload),
                 )
                 if candidate.get("ok") and candidate.get("expression"):
                     expression_text = str(candidate["expression"]).strip()
@@ -1611,6 +2052,9 @@ class TouchLearnAgent:
                 window_warnings.append(
                     f"当前 y 视窗会裁掉约 {ratio:.1f}% 的曲线采样点，建议扩大 y 范围或改用自动视窗。"
                 )
+        marks = payload.get("interval_marks")
+        if not isinstance(marks, dict):
+            marks = _interval_marks_from_text(raw_text)
         fields.update(
             {
                 "expression": expression.canonical,
@@ -1626,17 +2070,24 @@ class TouchLearnAgent:
                 "window_warnings": window_warnings,
             }
         )
+        if isinstance(marks, dict):
+            fields["interval_marks"] = marks
         notes.append(f"解析成功：{expression.canonical}；窗口 x∈[{_number(x_min)}, {_number(x_max)}]，y∈[{_number(y_min)}, {_number(y_max)}]。")
         notes.append(f"识别到 {len(points)} 个关键点。")
+        # Window behaviour is informational: the confirmation card already owns
+        # the x/y controls, so a question here would only re-ask what the user
+        # can see and change one line below.
         if window["auto_window"]:
-            questions.append("窗口由解析式自动计算；修改解析式后会重新计算。如需固定定义域，请取消“自动视窗”后填写 x 范围。")
+            notes.append("窗口由解析式自动计算；修改解析式后会重新计算。如需固定定义域，可取消“自动视窗”后填写 x 范围。")
         elif window["x_source"] == "auto":
-            questions.append("当前 x 范围为空，已临时按自动视窗计算；请在确认页补全 x 范围或勾选自动视窗。")
+            notes.append("当前没有手动 x 范围，已临时按自动视窗计算；可在确认页填写 x 范围或勾选自动视窗。")
         if window["auto_y"]:
             notes.append("y 范围根据当前 x 区间的曲线与关键点自动计算。")
         if clip["clipped"] and window_warnings:
             notes.append(f"注意：{window_warnings[-1]}")
-        questions.append("标题与中文标注使用中文盲文（GF 0019-2018），数字、拉丁字母和运算符号使用 GB/T 18028-2010 数学盲文，并附中文讲解音频；建议交付前由盲校教师复核多音字与分词。")
+        # A statement of fact about the encoding standard is not a question.
+        # Keeping it in questions made every function draft look unresolved.
+        notes.append("标题与中文标注使用中文盲文（GF 0019-2018），数字、拉丁字母和运算符号使用 GB/T 18028-2010 数学盲文，并附中文讲解音频；建议交付前由盲校教师复核多音字与分词。")
         if images:
             notes.append("图片已保存为来源证据；本次几何使用你确认的解析式。")
         return Draft(

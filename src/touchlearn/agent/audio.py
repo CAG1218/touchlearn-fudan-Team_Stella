@@ -70,6 +70,7 @@ def function_narration(
     numbers: Sequence[str],
     *,
     title_zh: str = "函数图像",
+    is_implicit: bool = False,
 ) -> dict[str, Any]:
     intro = f"这是一张{title_zh}的触觉图。图幅左上角有缺口，缺口方向是上方。"
     steps = [
@@ -82,12 +83,18 @@ def function_narration(
             steps.append(
                 f"编号 {number} 是{_point_name(point.kind)}，坐标是 x 等于 {_number(point.x)}，y 等于 {_number(point.y)}。"
             )
-    steps.append("沿粗曲线从左向右慢慢滑动，再滑回来，感受曲线的弯曲方向和开口。")
+    if is_implicit:
+        steps.append("这条曲线是一个方程的全部解，可能分成几段，也可能首尾相接；请沿每一段凸起的线慢慢摸一遍，不要只摸下半部分。")
+    else:
+        steps.append("沿粗曲线从左向右慢慢滑动，再滑回来，感受曲线的弯曲方向和开口。")
     steps.append(
         f"横轴范围是 {_number(x_min)} 到 {_number(x_max)}，纵轴范围是 {_number(y_min)} 到 {_number(y_max)}。"
     )
     steps.append("图幅下方的短横线是比例尺，旁边标着一个单位对应的长度。")
-    outro = f"解析式是 y 等于 {spoken_expression(expression)}。音频只描述读图顺序，不替代数学课上的讲解。"
+    if is_implicit:
+        outro = f"方程是 {spoken_expression(expression)}。音频只描述读图顺序，不替代数学课上的讲解。"
+    else:
+        outro = f"解析式是 y 等于 {spoken_expression(expression)}。音频只描述读图顺序，不替代数学课上的讲解。"
     return {"intro": intro, "steps": steps, "outro": outro}
 
 

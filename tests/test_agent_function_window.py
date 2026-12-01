@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +11,7 @@ from unittest.mock import patch
 from tests import EXAMPLES  # noqa: F401  (ensures src is on sys.path)
 
 from touchlearn.agent.agent import TouchLearnAgent
-from touchlearn.agent.expression import ExpressionError, parse_expression
+from touchlearn.agent.expression import ExpressionError, parse_curve, parse_expression
 from touchlearn.agent.parametric import _simplify_canvas_points
 
 
@@ -243,6 +244,183 @@ class FunctionPreviewTests(unittest.TestCase):
         actions = [step["action"] for step in trace]
         self.assertIn("encode_equation", actions)
         self.assertNotIn("skip_equation_braille", actions)
+
+
+class ImplicitCurveParsingTests(unittest.TestCase):
+    def test_circle_keeps_both_branches(self) -> None:
+        curve = parse_curve("x^2+y^2=1")
+        self.assertTrue(curve.is_implicit)
+        self.assertEqual(curve.canonical, "X^2+Y^2=1")
+        segments = curve.sample_in_window(-1.2, 1.2, -1.2, 1.2, 200)
+        values = [point[1] for segment in segments for point in segment]
+        self.assertTrue(values)
+        self.assertLess(min(values), -0.95, "下半圆丢失，说明方程被解成了单支函数")
+        self.assertGreater(max(values), 0.95, "上半圆丢失，说明方程被解成了单支函数")
+        self.assertLessEqual(min(point[0] for segment in segments for point in segment), -0.95)
+        self.assertGreaterEqual(max(point[0] for segment in segments for point in segment), 0.95)
+
+        x_min, x_max, y_min, y_max = curve.suggest_window()
+        self.assertLessEqual(x_min, -1.0)
+        self.assertGreaterEqual(x_max, 1.0)
+        self.assertLessEqual(y_min, -1.0)
+        self.assertGreaterEqual(y_max, 1.0)
+
+    def test_y_on_both_sides_is_not_reduced_to_a_function(self) -> None:
+        curve = parse_curve("y=x^2+y^2")
+        self.assertTrue(curve.is_implicit)
+        self.assertIn("Y", curve.canonical)
+        self.assertIn("=", curve.canonical)
+
+    def test_plain_functions_stay_single_valued(self) -> None:
+        for source in ("x^2-2x-3", "y=sin(x)", "f(x)=sqrt(x)"):
+            curve = parse_curve(source)
+            self.assertFalse(curve.is_implicit, source)
+
+    def _sample_points(self, source: str) -> tuple[list[float], list[float]]:
+        curve = parse_curve(source)
+        self.assertTrue(curve.is_implicit, source)
+        segments = curve.sample_in_window(-4.0, 4.0, -4.0, 4.0, 240)
+        points = [point for segment in segments for point in segment]
+        self.assertTrue(points, source)
+        return [x for x, _y in points], [y for _x, y in points]
+
+    def test_ellipse_keeps_both_axes(self) -> None:
+        xs, ys = self._sample_points("x^2/4+y^2/9=1")
+        self.assertLess(min(xs), -1.9)
+        self.assertGreater(max(xs), 1.9)
+        self.assertLess(min(ys), -2.9)
+        self.assertGreater(max(ys), 2.9)
+
+    def test_hyperbola_keeps_both_branches_and_skips_the_gap(self) -> None:
+        xs, ys = self._sample_points("x^2-y^2=1")
+        self.assertLess(min(xs), -3.5)
+        self.assertGreater(max(xs), 3.5)
+        self.assertLess(min(ys), -2.5)
+        self.assertGreater(max(ys), 2.5)
+        self.assertFalse(
+            any(abs(x) < 0.9 for x in xs), "双曲线不应穿过两支之间的空隙"
+        )
+
+    def test_sideways_parabola_keeps_both_y_branches(self) -> None:
+        xs, ys = self._sample_points("y^2=x")
+        self.assertGreaterEqual(min(xs), -0.05, "抛物线不应出现在 x<0")
+        self.assertGreater(max(xs), 3.5)
+        self.assertLess(min(ys), -1.7)
+        self.assertGreater(max(ys), 1.7)
+
+
+class ImplicitCurvePreviewTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.agent = TouchLearnAgent(output_root=Path(self.temp.name))
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_preview_marks_implicit_and_frames_the_whole_curve(self) -> None:
+        preview = self.agent.preview_function(
+            {"expression": "x^2+y^2=1", "auto_window": True}
+        )
+        self.assertTrue(preview["implicit"])
+        self.assertEqual(preview["key_points"], [])
+        self.assertFalse(any("没有自动关键点" in warning for warning in preview["warnings"]))
+        self.assertTrue(any("隐式方程" in warning for warning in preview["warnings"]))
+        self.assertLessEqual(preview["x_min"], -1.0)
+        self.assertGreaterEqual(preview["x_max"], 1.0)
+        self.assertLessEqual(preview["y_min"], -1.0)
+        self.assertGreaterEqual(preview["y_max"], 1.0)
+
+    def test_implicit_manual_window_reports_real_clipping(self) -> None:
+        cropped = self.agent.preview_function(
+            {
+                "expression": "x^2+y^2=1",
+                "auto_window": False,
+                "x_min": -0.5,
+                "x_max": 0.5,
+                "y_min": -0.5,
+                "y_max": 0.5,
+            }
+        )
+        self.assertTrue(cropped["clipped"])
+        self.assertGreater(cropped["clipped_ratio"], 0.02)
+        self.assertTrue(any("裁掉约" in warning for warning in cropped["warnings"]))
+
+        full = self.agent.preview_function(
+            {
+                "expression": "x^2+y^2=1",
+                "auto_window": False,
+                "x_min": -1.2,
+                "x_max": 1.2,
+                "y_min": -1.2,
+                "y_max": 1.2,
+            }
+        )
+        self.assertFalse(full["clipped"])
+
+    def test_prose_equation_is_extracted_without_solving_for_y(self) -> None:
+        draft = self.agent.analyze(
+            {"subject": "function", "text": "圆锥曲线x^2+y^2=1的图像"}
+        )
+        self.assertTrue(draft["ready"], msg=draft.get("questions"))
+        self.assertEqual(draft["fields"]["expression"], "X^2+Y^2=1")
+        self.assertTrue(draft["fields"]["implicit"])
+
+    def test_circle_build_draws_a_closed_curve_on_both_sides(self) -> None:
+        draft = self.agent.analyze(
+            {"subject": "function", "text": "圆锥曲线x^2+y^2=1的图像"}
+        )
+        with patch("touchlearn.agent.agent.synthesize_speech", return_value=(False, "test environment", None)):
+            result = self.agent.build(
+                draft["id"],
+                overrides={"fields": {"auto_window": True}},
+                public_base_url="http://127.0.0.1:8765",
+            )
+        job_dir = Path(self.temp.name) / "jobs" / result["job_id"]
+        payload = json.loads((job_dir / "diagram.json").read_text(encoding="utf-8"))
+        self.assertTrue(payload["layout"]["options"]["implicit"])
+
+        compliance = json.loads((job_dir / "compliance.json").read_text(encoding="utf-8"))
+        self.assertTrue(compliance["printable"])
+
+        svg = (job_dir / "preview.svg").read_text(encoding="utf-8")
+        self.assertIn('id="curve"', svg)
+        block = svg.split('id="curve"', 1)[1].split("</g>", 1)[0]
+        points = [
+            tuple(map(float, pair.split(",")))
+            for polyline in re.findall(r'<polyline points="([^"]+)"', block)
+            for pair in polyline.split()
+        ]
+        self.assertTrue(points)
+        ys = [y for _x, y in points]
+        # A5 plot is large enough for a unit circle; a semicircle would span
+        # roughly half this range.
+        self.assertGreater(max(ys) - min(ys), 70.0, "曲线只覆盖了半个圆")
+
+        sheet = (job_dir / "braille_map.md").read_text(encoding="utf-8")
+        self.assertIn("x·x+y·y=1", sheet)
+
+    def test_tangent_plate_stays_printable_after_label_placement(self) -> None:
+        """Steep curves leave little room; a crowded label must be dropped.
+
+        The previous fallback placed label_kp_4 directly on the curve
+        (0.00 mm), which made the whole tan(x) plate non-printable.
+        """
+        draft = self.agent.analyze({"subject": "function", "expression": "tan(x)"})
+        self.assertTrue(draft["ready"], msg=draft.get("questions"))
+        with patch("touchlearn.agent.agent.synthesize_speech", return_value=(False, "test environment", None)):
+            result = self.agent.build(
+                draft["id"],
+                overrides={"fields": {"auto_window": True}},
+                public_base_url="http://127.0.0.1:8765",
+            )
+        job_dir = Path(self.temp.name) / "jobs" / result["job_id"]
+        compliance = json.loads((job_dir / "compliance.json").read_text(encoding="utf-8"))
+        checks = {check["rule_id"]: check for check in compliance["checks"]}
+        self.assertTrue(compliance["printable"])
+        self.assertEqual(checks["tactile.annotation_distance"]["status"], "PASS")
+        self.assertGreaterEqual(
+            float(checks["tactile.annotation_distance"]["measured"].split()[0]), 2.0
+        )
 
 
 if __name__ == "__main__":

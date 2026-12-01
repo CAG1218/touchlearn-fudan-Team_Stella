@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import math
 import re
+from collections import defaultdict
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+from typing import ClassVar, Iterable, Sequence
 
 Number = float
 Node = tuple
@@ -75,9 +76,10 @@ def strip_function_prefix(text: str) -> str:
     return cleaned[match.end() :].strip() if match else cleaned
 
 
-def _normalise(text: str) -> str:
+def _replace_symbols(text: str) -> str:
     return (
-        strip_function_prefix(text)
+        str(text or "")
+        .strip()
         .replace("π", "pi")
         .replace("−", "-")
         .replace("–", "-")
@@ -86,6 +88,10 @@ def _normalise(text: str) -> str:
         .replace("²", "^2")
         .replace("³", "^3")
     )
+
+
+def _normalise(text: str) -> str:
+    return _replace_symbols(strip_function_prefix(text))
 
 
 def _tokenize(text: str) -> list[tuple[str, str]]:
@@ -182,6 +188,10 @@ class _Parser:
             lowered = value.lower()
             if lowered == "x":
                 return ("var",)
+            if lowered == "y":
+                # ``y`` is only legal inside an implicit equation; the
+                # single-variable evaluator raises if it ever reaches one.
+                return ("var_y",)
             if lowered in _CONSTANTS:
                 return ("num", float(_CONSTANTS[lowered]))
             if lowered in _FUNCTIONS:
@@ -206,19 +216,23 @@ class _Parser:
         raise ExpressionError(f"表达式不完整，遇到 {value!r}")
 
 
-def _evaluate(node: Node, x: float) -> float:
+def _evaluate(node: Node, x: float, y: float | None = None) -> float:
     kind = node[0]
     if kind == "num":
         return float(node[1])
     if kind == "var":
         return x
+    if kind == "var_y":
+        if y is None:
+            raise MathDomainError("单变量求值时出现了 y")
+        return y
     if kind == "unary":
-        value = _evaluate(node[2], x)
+        value = _evaluate(node[2], x, y)
         return -value if node[1] == "-" else value
     if kind == "bin":
         operator = node[1]
-        left = _evaluate(node[2], x)
-        right = _evaluate(node[3], x)
+        left = _evaluate(node[2], x, y)
+        right = _evaluate(node[3], x, y)
         try:
             if operator == "+":
                 return left + right
@@ -239,7 +253,7 @@ def _evaluate(node: Node, x: float) -> float:
         raise ExpressionError(f"未知运算符: {operator}")
     if kind == "call":
         name = node[1]
-        arguments = [_evaluate(argument, x) for argument in node[2]]
+        arguments = [_evaluate(argument, x, y) for argument in node[2]]
         _, function = _FUNCTIONS[name]
         try:
             if name == "sqrt" and arguments[0] < 0:
@@ -260,9 +274,9 @@ def _evaluate(node: Node, x: float) -> float:
     raise ExpressionError(f"未知节点: {kind}")
 
 
-def _safe_evaluate(node: Node, x: float) -> float | None:
+def _safe_evaluate(node: Node, x: float, y: float | None = None) -> float | None:
     try:
-        value = _evaluate(node, x)
+        value = _evaluate(node, x, y)
     except (MathDomainError, OverflowError, ValueError, ZeroDivisionError):
         return None
     if not math.isfinite(value):
@@ -298,9 +312,16 @@ class Expression:
     source: str
     node: Node
     canonical: str
+    is_implicit: ClassVar[bool] = False
 
     def evaluate(self, x: float) -> float | None:
         return _safe_evaluate(self.node, x)
+
+    def sample_in_window(
+        self, x_min: float, x_max: float, y_min: float, y_max: float, count: int = 900
+    ) -> list[list[tuple[float, float]]]:
+        """A single-valued function is sampled on x; the y window only clips."""
+        return self.sample(x_min, x_max, count)
 
     def sample(self, x_min: float, x_max: float, count: int = 600) -> list[list[tuple[float, float]]]:
         """Sample the curve and split it at undefined points or jumps."""
@@ -721,6 +742,315 @@ class Expression:
         return {"source": self.source, "canonical": self.canonical}
 
 
+@dataclass(frozen=True)
+class ImplicitCurve:
+    """An equation ``F(x, y) = 0`` drawn by contouring, not by y=f(x).
+
+    A conic such as ``x^2+y^2=1`` is not a single-valued function: solving it
+    for y yields ``y=±sqrt(1-x^2)`` and dropping either sign silently turns a
+    circle into a half-circle.  This class keeps both sides of the equation and
+    samples the zero set across the whole window, so every branch is drawn.
+    """
+
+    source: str
+    left_node: Node
+    right_node: Node
+    canonical: str
+    is_implicit: ClassVar[bool] = True
+
+    def evaluate(self, x: float) -> float | None:
+        """Implicit curves have no single y value per x."""
+        return None
+
+    def _value(self, x: float, y: float) -> float | None:
+        left = _safe_evaluate(self.left_node, x, y)
+        right = _safe_evaluate(self.right_node, x, y)
+        if left is None or right is None:
+            return None
+        value = left - right
+        return value if math.isfinite(value) else None
+
+    def sample_in_window(
+        self, x_min: float, x_max: float, y_min: float, y_max: float, count: int = 900
+    ) -> list[list[tuple[float, float]]]:
+        if x_max <= x_min or y_max <= y_min:
+            return []
+        segments = self._raw_segments(x_min, x_max, y_min, y_max, count)
+        return _join_contour_segments(segments)
+
+    def sample(self, x_min: float, x_max: float, count: int = 600) -> list[list[tuple[float, float]]]:
+        y_min, y_max = self.auto_y_range(x_min, x_max)
+        return self.sample_in_window(x_min, x_max, y_min, y_max, count)
+
+    def auto_y_range(self, x_min: float, x_max: float, pad: float = 0.12) -> tuple[float, float]:
+        _sx_min, _sx_max, suggest_y_min, suggest_y_max = self.suggest_window()
+        margin = max((suggest_y_max - suggest_y_min) * 0.5, 1.0)
+        bbox = self._contour_bbox(
+            x_min, x_max, suggest_y_min - margin, suggest_y_max + margin, samples=121
+        )
+        if bbox is None:
+            return (suggest_y_min, suggest_y_max)
+        _bx_min, _bx_max, low, high = bbox
+        if high - low < 1e-6:
+            high = low + 1.0
+        span = high - low
+        if span < 1.0:
+            centre = (high + low) / 2.0
+            low, high, span = centre - 0.5, centre + 0.5, 1.0
+        return (round(low - span * pad, 3), round(high + span * pad, 3))
+
+    def suggest_window(
+        self, default_min: float = -5.0, default_max: float = 5.0
+    ) -> tuple[float, float, float, float]:
+        """Frame the whole zero set; widen only when the default is empty.
+
+        A bounded conic keeps its full outline even when it was solved for y
+        elsewhere; an unbounded curve is shown at the first window where any
+        branch appears, because every finite window must crop it somewhere.
+        """
+        bbox: tuple[float, float, float, float] | None = None
+        for half in (5.0, 10.0, 20.0, 40.0):
+            bbox = self._contour_bbox(-half, half, -half, half, samples=101)
+            if bbox is not None:
+                break
+        if bbox is None:
+            low_x, high_x, low_y, high_y = default_min, default_max, default_min, default_max
+        else:
+            low_x, high_x, low_y, high_y = bbox
+
+        def framed(low: float, high: float) -> tuple[float, float]:
+            span = high - low
+            if span < 1.2:
+                centre = (high + low) / 2.0
+                return (centre - 0.6, centre + 0.6)
+            margin = span * 0.12
+            return (low - margin, high + margin)
+
+        low_x, high_x = framed(low_x, high_x)
+        low_y, high_y = framed(low_y, high_y)
+        return (round(low_x, 3), round(high_x, 3), round(low_y, 3), round(high_y, 3))
+
+    def extent(self) -> tuple[float, float, float, float] | None:
+        """Bounding box of the whole zero set, without the framing margin."""
+        low_x, high_x, low_y, high_y = self.suggest_window()
+        return self._contour_bbox(low_x, high_x, low_y, high_y, samples=121)
+
+    def clipped_ratio(
+        self, x_min: float, x_max: float, y_min: float, y_max: float
+    ) -> float:
+        """Fraction of the complete curve a manual window would crop.
+
+        ``sample_in_window`` only returns points inside the window, so it can
+        never report cropping on its own; this samples the full extent first
+        and then counts the points that fall outside the requested frame.
+        """
+        box = self.extent()
+        if box is None:
+            return 0.0
+        low_x, high_x, low_y, high_y = box
+        # Sampling exactly over the extent keeps boundary points on the
+        # boundary; widening by a margin would invent outside points for an
+        # unbounded curve and report a false crop.
+        segments = self._raw_segments(low_x, high_x, low_y, high_y, 181)
+        points = [point for segment in segments for point in segment]
+        if not points:
+            return 0.0
+        outside = sum(
+            1
+            for x, y in points
+            if x < x_min or x > x_max or y < y_min or y > y_max
+        )
+        return outside / len(points)
+
+    def _contour_bbox(
+        self, x_min: float, x_max: float, y_min: float, y_max: float, samples: int = 121
+    ) -> tuple[float, float, float, float] | None:
+        segments = self._raw_segments(x_min, x_max, y_min, y_max, samples)
+        if not segments:
+            return None
+        xs = [point[0] for segment in segments for point in segment]
+        ys = [point[1] for segment in segments for point in segment]
+        return (min(xs), max(xs), min(ys), max(ys))
+
+    def _raw_segments(
+        self, x_min: float, x_max: float, y_min: float, y_max: float, samples: int
+    ) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+        """Marching squares over the window; deterministic and branch-complete."""
+        if x_max <= x_min or y_max <= y_min:
+            return []
+        nx = max(40, min(int(samples), 420))
+        ny = max(40, min(int(round(nx * (y_max - y_min) / (x_max - x_min))), 600))
+        xs = [x_min + (x_max - x_min) * index / nx for index in range(nx + 1)]
+        ys = [y_min + (y_max - y_min) * index / ny for index in range(ny + 1)]
+        values: list[list[float | None]] = []
+        for y in ys:
+            values.append([self._value(x, y) for x in xs])
+
+        segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        for j in range(ny):
+            for i in range(nx):
+                f00 = values[j][i]
+                f10 = values[j][i + 1]
+                f11 = values[j + 1][i + 1]
+                f01 = values[j + 1][i]
+                if f00 is None or f10 is None or f11 is None or f01 is None:
+                    continue
+                code = (
+                    (1 if f00 > 0 else 0)
+                    | (2 if f10 > 0 else 0)
+                    | (4 if f11 > 0 else 0)
+                    | (8 if f01 > 0 else 0)
+                )
+                if code in {0, 15}:
+                    continue
+                p00 = (xs[i], ys[j])
+                p10 = (xs[i + 1], ys[j])
+                p11 = (xs[i + 1], ys[j + 1])
+                p01 = (xs[i], ys[j + 1])
+                e0 = _edge_point(p00, f00, p10, f10)
+                e1 = _edge_point(p10, f10, p11, f11)
+                e2 = _edge_point(p11, f11, p01, f01)
+                e3 = _edge_point(p01, f01, p00, f00)
+                edges = (e0, e1, e2, e3)
+                if code in {5, 10}:
+                    centre = self._value((xs[i] + xs[i + 1]) / 2.0, (ys[j] + ys[j + 1]) / 2.0)
+                    centre_positive = (
+                        centre > 0
+                        if centre is not None
+                        else (f00 + f10 + f11 + f01) / 4.0 > 0
+                    )
+                    if (code == 5 and centre_positive) or (code == 10 and not centre_positive):
+                        pairs = ((3, 0), (1, 2))
+                    else:
+                        pairs = ((0, 1), (2, 3))
+                else:
+                    pairs = _MARCHING_PAIRS[code]
+                for first, second in pairs:
+                    segments.append((edges[first], edges[second]))
+        return segments
+
+    def key_points(
+        self,
+        x_min: float,
+        x_max: float,
+        y_min: float | None = None,
+        y_max: float | None = None,
+        max_points: int = 6,
+    ) -> list[KeyPoint]:
+        """Implicit curves have no single-valued roots or extrema per column."""
+        return []
+
+    def display(self, limit: int = 42) -> str:
+        text = self.canonical
+        if len(text) <= limit:
+            return text
+        return text[: max(1, limit - 1)] + "…"
+
+    def to_dict(self) -> dict[str, object]:
+        return {"source": self.source, "canonical": self.canonical, "implicit": True}
+
+
+# Cell-edge pairs for the 16 marching-squares cases.  Bits are the four
+# corners: 1 bottom-left, 2 bottom-right, 4 top-right, 8 top-left.  Edges are
+# 0 bottom, 1 right, 2 top, 3 left.  The two saddle cases (5 and 10) are
+# resolved by the centre value inside ``_raw_segments``.
+_MARCHING_PAIRS: dict[int, tuple[tuple[int, int], ...]] = {
+    1: ((3, 0),),
+    2: ((0, 1),),
+    3: ((3, 1),),
+    4: ((1, 2),),
+    5: (),
+    6: ((0, 2),),
+    7: ((3, 2),),
+    8: ((2, 3),),
+    9: ((0, 2),),
+    10: (),
+    11: ((1, 2),),
+    12: ((1, 3),),
+    13: ((0, 1),),
+    14: ((3, 0),),
+}
+
+
+def _edge_point(
+    a: tuple[float, float], fa: float, b: tuple[float, float], fb: float
+) -> tuple[float, float]:
+    denominator = fa - fb
+    if denominator == 0.0:
+        return ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+    t = fa / denominator
+    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+
+
+def _join_contour_segments(
+    segments: Sequence[tuple[tuple[float, float], tuple[float, float]]],
+) -> list[list[tuple[float, float]]]:
+    """Stitch marching-squares cell segments into continuous polylines.
+
+    Adjacent cells compute the shared edge point from the same corner values,
+    so rounding the endpoint to 1e-9 units makes the keys identical and the
+    chain walk deterministic.
+    """
+    if not segments:
+        return []
+    ends: dict[tuple[float, float], list[tuple[int, int]]] = defaultdict(list)
+    keys: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for index, (a, b) in enumerate(segments):
+        ka = (round(a[0], 9), round(a[1], 9))
+        kb = (round(b[0], 9), round(b[1], 9))
+        keys.append((ka, kb))
+        ends[ka].append((index, 0))
+        ends[kb].append((index, 1))
+
+    used = [False] * len(segments)
+    lines: list[list[tuple[float, float]]] = []
+    for start in range(len(segments)):
+        if used[start]:
+            continue
+        used[start] = True
+        a, b = segments[start]
+        forward: list[tuple[float, float]] = []
+        tail = keys[start][1]
+        while True:
+            step = next(
+                (
+                    (index, endpoint)
+                    for index, endpoint in ends.get(tail, [])
+                    if not used[index]
+                ),
+                None,
+            )
+            if step is None:
+                break
+            index, endpoint = step
+            used[index] = True
+            nxt = segments[index][1] if endpoint == 0 else segments[index][0]
+            forward.append(nxt)
+            tail = keys[index][1] if endpoint == 0 else keys[index][0]
+        backward: list[tuple[float, float]] = []
+        head = keys[start][0]
+        while True:
+            step = next(
+                (
+                    (index, endpoint)
+                    for index, endpoint in ends.get(head, [])
+                    if not used[index]
+                ),
+                None,
+            )
+            if step is None:
+                break
+            index, endpoint = step
+            used[index] = True
+            nxt = segments[index][1] if endpoint == 0 else segments[index][0]
+            backward.append(nxt)
+            head = keys[index][1] if endpoint == 0 else keys[index][0]
+        line = list(reversed(backward)) + [a] + forward
+        lines.append(line)
+    return lines
+
+
 def _dedupe(values: Iterable[float], tolerance: float) -> list[float]:
     result: list[float] = []
     for value in sorted(values):
@@ -765,6 +1095,44 @@ def _canonical_display(text: str) -> str:
     return "".join(character if character in allowed else "?" for character in cleaned)
 
 
+def _canonical_side(text: str) -> str:
+    """Plate-label form of one side of an equation (no ``=``, no spaces)."""
+    cleaned = _replace_symbols(text).upper().replace("**", "^").replace("*", "")
+    cleaned = re.sub(r"\s+", "", cleaned)
+    allowed = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-./^()")
+    return "".join(character if character in allowed else "?" for character in cleaned)
+
+
+def _canonical_equation(left: str, right: str) -> str:
+    return f"{_canonical_side(left)}={_canonical_side(right)}"
+
+
+def _has_variable(node: Node, name: str = "y") -> bool:
+    kind = node[0]
+    if kind == "var_y":
+        return name == "y"
+    if kind == "var":
+        return name == "x"
+    if kind == "unary":
+        return _has_variable(node[2], name)
+    if kind == "bin":
+        return _has_variable(node[2], name) or _has_variable(node[3], name)
+    if kind == "call":
+        return any(_has_variable(argument, name) for argument in node[2])
+    return False
+
+
+def _is_bare_variable(node: Node, name: str = "y") -> bool:
+    return node[0] == ("var_y" if name == "y" else "var")
+
+
+def _parse_node(text: str) -> Node:
+    cleaned = text.strip()
+    if not cleaned:
+        raise ExpressionError("表达式为空")
+    return _Parser(_tokenize(cleaned)).parse()
+
+
 def parse_expression(text: str) -> Expression:
     source = strip_function_prefix(text)
     if not source:
@@ -774,6 +1142,107 @@ def parse_expression(text: str) -> Expression:
     tokens = _tokenize(source)
     node = _Parser(tokens).parse()
     return Expression(source=source, node=node, canonical=_canonical_display(source))
+
+
+_EMBEDDED_EQUATION_RE = re.compile(
+    r"([A-Za-z0-9xyXY+\-*/^()., ]*=[A-Za-z0-9xyXY+\-*/^()., ]+)"
+)
+
+
+def parse_curve(text: str) -> Expression | ImplicitCurve:
+    """Parse anything the user can mean by a curve.
+
+    ``x^2-3x+2`` and ``y=sin(x)`` are single-valued functions.  An equation
+    with ``y`` on both sides, or a bare relation such as ``x^2+y^2=1``, is a
+    set of points and becomes an :class:`ImplicitCurve` so neither branch is
+    dropped.  This is what keeps a circle a circle instead of a semicircle.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        raise ExpressionError("表达式为空")
+    if len(raw) > 400:
+        raise ExpressionError("表达式过长（最多 400 个字符）")
+    cleaned = _replace_symbols(raw)
+
+    prefix = _FUNCTION_PREFIX_RE.match(cleaned)
+    if prefix:
+        right_text = cleaned[prefix.end() :].strip()
+        if not right_text:
+            raise ExpressionError("等号右侧为空")
+        right_node = _parse_node(right_text)
+        if not _has_variable(right_node, "y"):
+            return Expression(
+                source=right_text,
+                node=right_node,
+                canonical=_canonical_side(right_text),
+            )
+        return ImplicitCurve(
+            source=raw,
+            left_node=("var_y",),
+            right_node=right_node,
+            canonical=_canonical_equation("y", right_text),
+        )
+
+    if "=" in cleaned:
+        if cleaned.count("=") != 1:
+            raise ExpressionError("一次只能输入一个等号")
+        left_text, right_text = (part.strip() for part in cleaned.split("=", 1))
+        if not left_text or not right_text:
+            raise ExpressionError("等号两侧都不能为空")
+        left_node = _parse_node(left_text)
+        right_node = _parse_node(right_text)
+        if _is_bare_variable(left_node, "y") and not _has_variable(right_node, "y"):
+            return Expression(
+                source=right_text,
+                node=right_node,
+                canonical=_canonical_side(right_text),
+            )
+        return ImplicitCurve(
+            source=raw,
+            left_node=left_node,
+            right_node=right_node,
+            canonical=_canonical_equation(left_text, right_text),
+        )
+
+    node = _parse_node(cleaned)
+    if _has_variable(node, "y"):
+        return ImplicitCurve(
+            source=raw,
+            left_node=node,
+            right_node=("num", 0.0),
+            canonical=_canonical_equation(cleaned, "0"),
+        )
+    return Expression(source=cleaned, node=node, canonical=_canonical_side(cleaned))
+
+
+def parse_embedded_curve(text: str) -> Expression | ImplicitCurve | None:
+    """Pull an equation out of prose such as ``圆锥曲线x^2+y^2=1的图像``.
+
+    The router and the LLM both used to "help" by solving ``x^2+y^2=1`` for y,
+    which loses a branch before the geometry engine ever sees it.  Extracting
+    the relation verbatim keeps the original equation intact.
+    """
+    source = _replace_symbols(text)
+    best: tuple[int, str] | None = None
+    for match in _EMBEDDED_EQUATION_RE.finditer(source):
+        candidate = match.group(1).strip().strip(", ")
+        if "=" not in candidate:
+            continue
+        if not re.search(r"[xXyY]", candidate):
+            continue
+        try:
+            parsed = parse_curve(candidate)
+        except ExpressionError:
+            continue
+        length = len(candidate)
+        if best is None or length > best[0]:
+            best = (length, candidate)
+    if best is None:
+        return None
+    try:
+        return parse_curve(best[1])
+    except ExpressionError:
+        return None
 
 
 def expression_from_coefficients(a: float, b: float, c: float) -> Expression:

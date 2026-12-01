@@ -67,7 +67,12 @@ from .document import (
     estimate_paper,
     normalize_document,
 )
-from .expression import Expression, ExpressionError, parse_expression, strip_function_prefix
+from .expression import (
+    Expression,
+    ExpressionError,
+    parse_curve,
+    parse_embedded_curve,
+)
 from .circuit import CircuitError, circuit_from_scene, circuit_to_scene, normalize_circuit
 from .llm import llm_status, resolve_selection
 from .parametric import (
@@ -765,10 +770,10 @@ def _looks_like_new_expression(text: str) -> bool:
     if re.search(r"(?:y|f\s*\(\s*x\s*\))\s*=", value, re.IGNORECASE):
         return True
     try:
-        parse_expression(value)
+        parse_curve(value)
         return True
     except ExpressionError:
-        return False
+        return parse_embedded_curve(value) is not None
 
 
 def _carry_previous_inputs(
@@ -1838,7 +1843,18 @@ class TouchLearnAgent:
 
     @staticmethod
     def _function_clip_warning(expression: Expression, window: dict[str, Any]) -> dict[str, Any]:
-        segments = expression.sample(window["x_min"], window["x_max"], 800)
+        if getattr(expression, "is_implicit", False):
+            ratio = expression.clipped_ratio(
+                window["x_min"], window["x_max"], window["y_min"], window["y_max"]
+            )
+            return {"clipped": ratio > 0.02, "clipped_ratio": round(ratio, 4)}
+        segments = expression.sample_in_window(
+            window["x_min"],
+            window["x_max"],
+            window["y_min"],
+            window["y_max"],
+            800,
+        )
         values = [y for segment in segments for _, y in segment]
         if not values:
             return {"clipped": False, "clipped_ratio": 0.0}
@@ -1853,7 +1869,8 @@ class TouchLearnAgent:
 
     def preview_function(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Deterministic preview used while the user edits a function draft."""
-        expression = parse_expression(str(payload.get("expression") or ""))
+        expression = parse_curve(str(payload.get("expression") or ""))
+        implicit = bool(getattr(expression, "is_implicit", False))
         window = self._function_window(expression, payload)
         points = expression.key_points(
             window["x_min"],
@@ -1871,17 +1888,25 @@ class TouchLearnAgent:
                     f"自动视窗按分位数避开极端值，约 {ratio:.1f}% 的远端采样点不在板面内；"
                     "这是自动取景，如需完整曲线可取消自动视窗后手动扩大 y 范围。"
                 )
+            elif implicit:
+                warnings.append(
+                    f"当前视窗会裁掉约 {ratio:.1f}% 的曲线；"
+                    "可勾选自动视窗或手动扩大 x、y 范围。"
+                )
             else:
                 warnings.append(
                     f"当前 y 视窗会裁掉约 {ratio:.1f}% 的曲线采样点；"
                     "可勾选自动视窗或手动增大 y 范围。"
                 )
-        if not points:
+        if implicit:
+            warnings.append("这是隐式方程，已按整条曲线绘制（含上下各支），不会只解出一半。")
+        elif not points:
             warnings.append("当前视窗内没有自动关键点；请检查解析式与范围。")
         return {
             "expression": expression.canonical,
             "source": expression.source,
             **window,
+            "implicit": implicit,
             "key_points": [point.to_dict() for point in points],
             "warnings": warnings,
             **clip,
@@ -1900,8 +1925,6 @@ class TouchLearnAgent:
         questions: list[str] = []
         explicit_expression = str(payload.get("expression") or "").strip()
         expression_text = explicit_expression
-        if expression_text.lower().startswith("y="):
-            expression_text = expression_text[2:].strip()
         fields: dict[str, Any] = {"expression": expression_text}
         if payload.get("paper"):
             fields["paper"] = payload["paper"]
@@ -1910,49 +1933,58 @@ class TouchLearnAgent:
         raw_text = str(payload.get("text") or payload.get("prompt") or payload.get("request") or "").strip()
         if not expression_text and raw_text:
             try:
-                parse_expression(raw_text)
+                parse_curve(raw_text)
                 expression_text = raw_text
                 fields["expression"] = expression_text
             except ExpressionError:
-                candidate = extract_function(
-                    raw_text,
-                    model=selection.get("model") or None,
-                    effort=selection.get("effort") or None,
-                    vision_model=selection.get("vision_model") or None,
-                    known=_known_state(payload),
-                )
-                if candidate.get("ok") and candidate.get("expression"):
-                    expression_text = str(candidate["expression"]).strip()
+                embedded = parse_embedded_curve(raw_text)
+                if embedded is not None:
+                    # An equation written inside Chinese prose must reach the
+                    # geometry engine verbatim.  Asking the LLM first used to
+                    # solve x^2+y^2=1 for y and lose the lower branch.
+                    expression_text = embedded.source
                     fields["expression"] = expression_text
-                    fields["extraction"] = {
-                        "provider": candidate.get("provider"),
-                        "model": candidate.get("model"),
-                        "effort": selection.get("effort"),
-                        "confidence": candidate.get("confidence"),
-                    }
-                    for item in candidate.get("notes") or []:
-                        if isinstance(item, str) and item.strip():
-                            notes.append(f"文本解析：{item.strip()}")
-                    for item in candidate.get("questions") or []:
-                        if isinstance(item, str) and item.strip():
-                            questions.append(item.strip())
-                    if payload.get("x_min") is None and payload.get("x_max") is None:
-                        read_x_min = candidate.get("x_min")
-                        read_x_max = candidate.get("x_max")
-                        if (
-                            isinstance(read_x_min, (int, float))
-                            and isinstance(read_x_max, (int, float))
-                            and not isinstance(read_x_min, bool)
-                            and not isinstance(read_x_max, bool)
-                            and float(read_x_max) > float(read_x_min)
-                        ):
-                            payload["x_min"] = float(read_x_min)
-                            payload["x_max"] = float(read_x_max)
-                            notes.append(
-                                f"从文本中读取到横轴范围 x∈[{_number(float(read_x_min))}, {_number(float(read_x_max))}]，可修改。"
-                            )
-                elif candidate.get("message"):
-                    notes.append(str(candidate["message"]))
+                    notes.append("已从描述中直接提取方程，保留原式（不拆成单支函数）。")
+                else:
+                    candidate = extract_function(
+                        raw_text,
+                        model=selection.get("model") or None,
+                        effort=selection.get("effort") or None,
+                        vision_model=selection.get("vision_model") or None,
+                        known=_known_state(payload),
+                    )
+                    if candidate.get("ok") and candidate.get("expression"):
+                        expression_text = str(candidate["expression"]).strip()
+                        fields["expression"] = expression_text
+                        fields["extraction"] = {
+                            "provider": candidate.get("provider"),
+                            "model": candidate.get("model"),
+                            "effort": selection.get("effort"),
+                            "confidence": candidate.get("confidence"),
+                        }
+                        for item in candidate.get("notes") or []:
+                            if isinstance(item, str) and item.strip():
+                                notes.append(f"文本解析：{item.strip()}")
+                        for item in candidate.get("questions") or []:
+                            if isinstance(item, str) and item.strip():
+                                questions.append(item.strip())
+                        if payload.get("x_min") is None and payload.get("x_max") is None:
+                            read_x_min = candidate.get("x_min")
+                            read_x_max = candidate.get("x_max")
+                            if (
+                                isinstance(read_x_min, (int, float))
+                                and isinstance(read_x_max, (int, float))
+                                and not isinstance(read_x_min, bool)
+                                and not isinstance(read_x_max, bool)
+                                and float(read_x_max) > float(read_x_min)
+                            ):
+                                payload["x_min"] = float(read_x_min)
+                                payload["x_max"] = float(read_x_max)
+                                notes.append(
+                                    f"从文本中读取到横轴范围 x∈[{_number(float(read_x_min))}, {_number(float(read_x_max))}]，可修改。"
+                                )
+                    elif candidate.get("message"):
+                        notes.append(str(candidate["message"]))
         images = [item for item in files if item["extension"] in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}]
         vision_confidence = 0.0
         if not expression_text and images:
@@ -2011,9 +2043,12 @@ class TouchLearnAgent:
             )
 
         try:
-            expression = parse_expression(expression_text)
+            expression = parse_curve(expression_text)
         except ExpressionError as error:
-            questions.append(f"解析式无法解析：{error}。请修改为 x 的单变量表达式。")
+            questions.append(
+                f"解析式无法解析：{error}。请修改为单变量表达式（如 x^2-2x-3）"
+                "或方程（如 x^2+y^2=1）。"
+            )
             return Draft(
                 id=draft_id,
                 subject="function",
@@ -2025,6 +2060,7 @@ class TouchLearnAgent:
                 notes=notes,
                 files=files,
             )
+        implicit = bool(getattr(expression, "is_implicit", False))
 
         try:
             window = self._function_window(expression, payload)
@@ -2058,6 +2094,7 @@ class TouchLearnAgent:
         fields.update(
             {
                 "expression": expression.canonical,
+                "implicit": implicit,
                 "x_min": round(x_min, 4),
                 "x_max": round(x_max, 4),
                 "y_min": round(y_min, 4),
@@ -2073,7 +2110,10 @@ class TouchLearnAgent:
         if isinstance(marks, dict):
             fields["interval_marks"] = marks
         notes.append(f"解析成功：{expression.canonical}；窗口 x∈[{_number(x_min)}, {_number(x_max)}]，y∈[{_number(y_min)}, {_number(y_max)}]。")
-        notes.append(f"识别到 {len(points)} 个关键点。")
+        if implicit:
+            notes.append("这是隐式方程，按整条零集曲线绘制（上下各支都保留），因此不标单值关键点。")
+        else:
+            notes.append(f"识别到 {len(points)} 个关键点。")
         # Window behaviour is informational: the confirmation card already owns
         # the x/y controls, so a question here would only re-ask what the user
         # can see and change one line below.
@@ -3626,7 +3666,8 @@ class TouchLearnAgent:
     def _build_function(self, job_dir: Path, fields: dict[str, Any], progress: Progress) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         progress(10, "解析函数与关键点")
         expression_text = str(fields.get("expression") or "").strip()
-        expression = parse_expression(expression_text)
+        expression = parse_curve(expression_text)
+        implicit = bool(getattr(expression, "is_implicit", False))
         # The build runs the same window resolver as the confirmation preview.
         # In auto mode this deliberately ignores any x/y values carried over
         # from an older expression, so stale numbers can never reach geometry.
@@ -3637,9 +3678,23 @@ class TouchLearnAgent:
         y_max = window["y_max"]
         points = expression.key_points(x_min, x_max, y_min, y_max, max_points=6)
         numbers = _point_number_map(points)
-        title = "QUADRATIC FUNCTION" if "^2" in expression.canonical else "FUNCTION GRAPH"
-        title_zh = "二次函数图像" if "^2" in expression.canonical else "函数图像"
-        audio = function_narration(expression.canonical, x_min, x_max, y_min, y_max, points, numbers, title_zh=title_zh)
+        if implicit:
+            title = "IMPLICIT CURVE"
+            title_zh = "隐式方程曲线"
+        else:
+            title = "QUADRATIC FUNCTION" if "^2" in expression.canonical else "FUNCTION GRAPH"
+            title_zh = "二次函数图像" if "^2" in expression.canonical else "函数图像"
+        audio = function_narration(
+            expression.canonical,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            points,
+            numbers,
+            title_zh=title_zh,
+            is_implicit=implicit,
+        )
 
         elements: list[dict[str, Any]] = [
             {
@@ -3703,6 +3758,7 @@ class TouchLearnAgent:
                 "engine": "function_plot",
                 "options": {
                     "expression": expression.canonical,
+                    "implicit": implicit,
                     "x_min": x_min,
                     "x_max": x_max,
                     "y_min": y_min,

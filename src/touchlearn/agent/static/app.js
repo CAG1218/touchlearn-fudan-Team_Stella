@@ -1598,7 +1598,7 @@
     const derived = autoWindow ? "readonly" : "";
     return `
       <div class="field-grid">
-        ${field("函数解析式", `<input class="input mono" data-field="expression" type="text" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" value="${escapeHtml(fields.expression || "")}" placeholder="例如 x^2-2x-3 或 2sin(x)+1">`, true)}
+        ${field("函数解析式", `<input class="input mono" data-field="expression" type="text" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" value="${escapeHtml(fields.expression || "")}" placeholder="例如 x^2-2x-3、2sin(x)+1 或 x^2+y^2=1">`, true)}
       </div>
       <label class="checkline">
         <input type="checkbox" data-field="auto_window" ${autoWindow ? "checked" : ""}>
@@ -2402,8 +2402,10 @@
     }
     const points = card.querySelector("[data-key-points]");
     if (points) {
-      points.innerHTML = renderKeyPoints(result.key_points)
-        || '<p class="hint-line">当前视窗内没有自动关键点，请检查解析式与范围。</p>';
+      const emptyHint = result.implicit
+        ? '<p class="hint-line">这是隐式方程，已按整条曲线绘制（含上下各支），因此不标单值关键点。</p>'
+        : '<p class="hint-line">当前视窗内没有自动关键点，请检查解析式与范围。</p>';
+      points.innerHTML = renderKeyPoints(result.key_points) || emptyHint;
     }
     updateFunctionQuestions(card, result);
     const warnings = Array.isArray(result.warnings) ? result.warnings.slice() : [];

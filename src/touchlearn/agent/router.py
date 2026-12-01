@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .llm import chat_json, llm_status
-from .expression import ExpressionError, parse_expression
+from .expression import ExpressionError, parse_curve, parse_embedded_curve
 
 SUBJECTS = {"function", "robot", "mesh", "scene", "document", "unsupported"}
 
@@ -367,6 +367,10 @@ def _heuristic(
         function += 2
     if re.search(r"\b(?:sin|cos|tan|sqrt|log|abs|exp|ln)\s*\(", lowered) or EXPRESSION_RE.search(stripped):
         function += 2
+    if parse_embedded_curve(stripped) is not None:
+        # An equation such as x^2+y^2=1 has no "y=" prefix, so the old scorer
+        # sent it to the generic scene engine.
+        function += 2
     if unsupported and unsupported >= max(robot, function, scene, document):
         return RouteDecision(
             "unsupported",
@@ -487,7 +491,7 @@ FUNCTION_SYSTEM = (
     "只提取用户明确给出的信息；看不清或没有给出的窗口必须省略，不能猜测。"
 )
 
-FUNCTION_PROMPT = """从下面的需求中提取一个单变量函数。
+FUNCTION_PROMPT = """从下面的需求中提取一个函数或方程。
 
 用户需求：
 {text}
@@ -496,7 +500,7 @@ FUNCTION_PROMPT = """从下面的需求中提取一个单变量函数。
 {known}
 
 输出 JSON：
-{{"expression":"用 x 表示的单变量表达式，^ 表示幂，函数名限 sin/cos/tan/sqrt/log/abs/exp/ln","x_min":可选数字,"x_max":可选数字,"notes":["依据"],"questions":["需要确认的问题"],"confidence":0.0}}
+{{"expression":"用 x 表示的单变量表达式，或形如 x^2+y^2=1 的方程；^ 表示幂；函数名限 sin/cos/tan/asin/acos/atan/sqrt/log/log10/ln/abs/exp/floor/ceil/round/min/max/pow（以及指数写法）","x_min":可选数字,"x_max":可选数字,"notes":["依据"],"questions":["需要确认的问题"],"confidence":0.0}}
 
 规则：
 1. 只使用用户明确提到的函数；如果只说了“正弦曲线”，可写 sin(x)，并在 questions 中请用户确认振幅和周期。
@@ -504,10 +508,19 @@ FUNCTION_PROMPT = """从下面的需求中提取一个单变量函数。
 3. 如果用户给了定义域，填入 x_min/x_max；否则省略。
 4. 不要输出 y_min/y_max，纵轴由几何引擎自动计算。
 5. “已确定的信息”里已经有的解析式或范围不要再问；questions 只列真正阻塞提取的问题，最多 2 条，没有就留空数组。
+6. 如果输入是含 x 和 y 的方程（如 x^2+y^2=1、x^2-y^2=1、y^2=x），原样输出整个方程，不要解成 y=... 或只取正支；几何引擎会画出全部曲线。
 """
 
 
 def _heuristic_function(text: str) -> dict[str, Any] | None:
+    embedded = parse_embedded_curve(text)
+    if embedded is not None and getattr(embedded, "is_implicit", False):
+        return {
+            "expression": embedded.source,
+            "confidence": 0.8,
+            "notes": ["从文本中提取到方程，已保留原式，不拆成单支函数。"],
+            "source": "explicit",
+        }
     match = EXPRESSION_RE.search(text)
     if match:
         candidate = match.group(1).strip().rstrip("。，,;；")
@@ -609,7 +622,7 @@ def extract_function(
             return value
         return {"ok": False, "message": "模型没有给出可靠表达式，请手动填写。", "confidence": 0.0, "expression": ""}
     try:
-        parsed = parse_expression(expression)
+        parsed = parse_curve(expression)
     except ExpressionError as error:
         return {"ok": False, "message": f"模型给出的表达式无法解析：{error}", "confidence": 0.0, "expression": expression}
 

@@ -15,7 +15,7 @@ python scripts/degrade_drill.py --out <path>       # 降级演练，需先启动
 
 ## 硬性约束
 
-- 版本号在 `src/touchlearn/__init__.py` 固定为 `0.6.0`，`deploy/install-update.sh` 会硬校验；升级必须同时改脚本。
+- 版本号在 `src/touchlearn/__init__.py` 固定为 `0.6.1`，`deploy/install-update.sh` 会硬校验；升级必须同时改脚本。
 - 密钥、令牌、服务器口令只从环境变量或本机 `.env` 读取，不得写入代码、注释、测试夹具或提交历史。
 - 几何、盲文、可打印性与合规结论保持确定性；大模型只做理解（分类、抽取、场景 JSON），其输出不得直接当作几何结果。
 - 正文类长文字走 `agent/document.py`，按盲文方数换行、正文行距固定 12 mm；不得塞进场景板标签，也不得为排下更多字压低行距。

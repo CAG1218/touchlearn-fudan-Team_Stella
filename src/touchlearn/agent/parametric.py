@@ -25,7 +25,7 @@ from ..layout import (
 )
 from ..model import Diagram
 from ..printability import feature_distance
-from .expression import Expression, ExpressionError, expression_from_coefficients, parse_expression
+from .expression import Expression, ExpressionError, expression_from_coefficients, parse_curve
 
 BBox = tuple[float, float, float, float]
 
@@ -575,7 +575,7 @@ _MATH_MAX_POWER = 4
 
 def _math_level(node: tuple) -> int:
     kind = node[0]
-    if kind in {"num", "var"}:
+    if kind in {"num", "var", "var_y"}:
         return 4
     if kind == "unary":
         return 3
@@ -609,6 +609,8 @@ def _math_label(node: tuple, minimum: int = 0) -> str:
         return _format_number(value)
     if kind == "var":
         return "x"
+    if kind == "var_y":
+        return "y"
     if kind == "unary":
         sign = node[1]
         if sign not in {"+", "-"}:
@@ -686,11 +688,9 @@ def _expression_from_diagram(diagram: Diagram) -> Expression:
     if isinstance(coefficients, dict) and {"a", "b", "c"} <= set(coefficients):
         return expression_from_coefficients(float(coefficients["a"]), float(coefficients["b"]), float(coefficients["c"]))
     text = str(candidate).strip()
-    if text.lower().startswith("y="):
-        text = text[2:]
     if not text:
         raise ExpressionError("函数板缺少解析式：请提供 expression 或 coefficients")
-    return parse_expression(text)
+    return parse_curve(text)
 
 
 def _point_element_id(diagram: Diagram, x: float, y: float, fallback: str) -> str:
@@ -713,6 +713,7 @@ def build_function_layout(diagram: Diagram) -> LayoutResult:
     margin = max(float(diagram.canvas.margin_mm), 6.0)
     options = diagram.layout.get("options", {})
     expression = _expression_from_diagram(diagram)
+    implicit = bool(getattr(expression, "is_implicit", False))
 
     if options.get("x_min") is not None and options.get("x_max") is not None:
         x_min = float(options["x_min"])
@@ -763,7 +764,12 @@ def build_function_layout(diagram: Diagram) -> LayoutResult:
     # raised glyphs so it can be compared with a printed textbook.  Chinese
     # explanations travel in braille elsewhere on the plate.
     equation = builder.feature("equation", "equation", label=expression.canonical)
-    raw = f"y={expression.canonical.lower().replace('**', '^')}"
+    if implicit:
+        # An implicit equation has no "y=" form: printing one would claim the
+        # curve is a function and hide the fact that both branches are shown.
+        raw = expression.canonical.lower().replace("**", "^")
+    else:
+        raw = f"y={expression.canonical.lower().replace('**', '^')}"
     equation_label = "".join(character for character in raw.upper() if character in _ALLOWED)
     if equation_label:
         equation_height = 5.0
@@ -785,7 +791,14 @@ def build_function_layout(diagram: Diagram) -> LayoutResult:
     # line rather than guessing a pattern, and the warning says which one.
     equation_braille = None
     try:
-        math_text = "y=" + _math_label(expression.node)
+        if implicit:
+            math_text = (
+                _math_label(expression.left_node)
+                + "="
+                + _math_label(expression.right_node)
+            )
+        else:
+            math_text = "y=" + _math_label(expression.node)
     except MathLabelError as error:
         math_text = ""
         builder.warnings.append(f"解析式盲文已省略：{error}")
@@ -929,18 +942,25 @@ def build_function_layout(diagram: Diagram) -> LayoutResult:
     obstacles: list[Feature] = [
         item for item in (title, equation, equation_braille, axes) if item is not None and item.primitives
     ]
-    reserved: list[BBox] = [(*_qr_zone(builder, width, height, margin),)]
+    # The footer is drawn after the labels, so it is not an obstacle in the
+    # placement loop.  Reserving its band keeps a key-point label on a curve
+    # that dips to the bottom edge from landing on top of the footer text.
+    reserved: list[BBox] = [
+        (*_qr_zone(builder, width, height, margin),),
+        (0.0, plot_bottom, width, max(height - plot_bottom, 0.0)),
+    ]
 
     # Mark discontinuities with a dashed vertical line before clipping the curve.
-    raw_segments = _indices(expression, x_min, x_max, 900)
+    raw_segments = expression.sample_in_window(x_min, x_max, y_min, y_max, 900)
     sample_step = x_span / 900.0
     asymptotes: list[float] = []
-    for first, second in zip(raw_segments, raw_segments[1:]):
-        if not first or not second:
-            continue
-        gap = second[0][0] - first[-1][0]
-        if 0.0 < gap <= sample_step * 4.0 and abs(second[0][1] - first[-1][1]) > max(y_span * 0.8, 10.0):
-            asymptotes.append((first[-1][0] + second[0][0]) / 2.0)
+    if not implicit:
+        for first, second in zip(raw_segments, raw_segments[1:]):
+            if not first or not second:
+                continue
+            gap = second[0][0] - first[-1][0]
+            if 0.0 < gap <= sample_step * 4.0 and abs(second[0][1] - first[-1][1]) > max(y_span * 0.8, 10.0):
+                asymptotes.append((first[-1][0] + second[0][0]) / 2.0)
     if asymptotes:
         asymptote_feature = builder.feature("asymptote", "asymptote")
         for x_value in asymptotes:
@@ -966,6 +986,7 @@ def build_function_layout(diagram: Diagram) -> LayoutResult:
         builder.warnings.append("表达式在当前窗口内没有可见曲线，请扩大定义域或值域。")
     obstacles.append(curve)
 
+    point_features: list[tuple[int, Any, Feature]] = []
     for order, point in enumerate(key_points, start=1):
         x_canvas, y_canvas = to_canvas(point.x, point.y)
         feature_id = _point_element_id(diagram, point.x, point.y, f"kp_{order}")
@@ -981,6 +1002,14 @@ def build_function_layout(diagram: Diagram) -> LayoutResult:
         point_feature = builder.feature(feature_id, "point", point_name, semantic_id=feature_id, index=order)
         builder.circle(point_feature, x_canvas, y_canvas, 3.0)
         obstacles.append(point_feature)
+        point_features.append((order, point, point_feature))
+
+    # Every marker is registered before any label is placed.  Placing a label
+    # in the same loop as its marker let a later marker land 1.87 mm from an
+    # earlier label, which is why sin(x) used to fail the clearance report.
+    for order, point, point_feature in point_features:
+        feature_id = point_feature.id
+        x_canvas, y_canvas = to_canvas(point.x, point.y)
         if point.kind == "root":
             derivative = expression._derivative(point.x, max(x_span / 2000.0, 1e-6))
             if derivative is not None and derivative > 0:
@@ -999,7 +1028,7 @@ def build_function_layout(diagram: Diagram) -> LayoutResult:
         # The point name is Chinese prose and therefore travels in braille
         # underneath the coordinate.
         coordinate = f"({_format_number(point.x)},{_format_number(point.y)})"
-        _place_label(
+        label = _place_label(
             builder,
             f"label_{feature_id}",
             coordinate,
@@ -1011,7 +1040,15 @@ def build_function_layout(diagram: Diagram) -> LayoutResult:
             index=order,
             preferred=preferred,
             braille_text=point_name,
+            require_clear=True,
         )
+        if label is None:
+            builder.warnings.append(
+                f"关键点 {feature_id} 的坐标标注与曲线或其他标注不足 {MIN_CLEARANCE:.1f} mm，已省略标注；"
+                "关键点圆点和音频讲解仍然保留。"
+            )
+        else:
+            obstacles.append(label)
         builder.trace.append(
             {
                 "stage": "layout",

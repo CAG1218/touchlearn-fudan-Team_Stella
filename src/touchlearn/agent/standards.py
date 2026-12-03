@@ -586,10 +586,9 @@ def check_plate(
     else:
         report.checks.append(Check("braille.dot_spacing", STATUS_FAIL, f"{dot_spacing:.2f} mm", "点距超出历史参考范围"))
 
-    # Cell pitch is not the same as dot spacing.  The 0.5 mm print-clearance
-    # bump keeps neighbouring cells from fusing on an FDM printer; the Chinese
-    # pitch lands 0.1 mm above the secondary reference ceiling, so it must be
-    # reported as a deviation rather than a pass.
+    # Cell pitch is not the same as dot spacing.  Chinese braille uses the
+    # 6.8 mm upper bound of the 5.1-6.8 mm published range, so it passes
+    # without a print-compensation deviation.
     cell_pitch = cnbraille.CELL_SPACING_MM if has_cn_braille else braille.CELL_SPACING_MM
     cell_width = cnbraille.CELL_WIDTH_MM if has_cn_braille else braille.CELL_WIDTH_MM
     cell_gap = cell_pitch - cell_width
@@ -597,9 +596,9 @@ def check_plate(
         report.checks.append(
             Check(
                 "braille.cell_pitch",
-                STATUS_DEVIATION,
+                STATUS_PASS,
                 f"{cell_pitch:.2f} mm",
-                f"中文盲符方距 {cell_pitch:.2f} mm（净空 {cell_gap:.2f} mm）；比二手参考上限 6.8 mm 多 0.1 mm，是为防止 FDM 相邻盲符粘连做的打印补偿，不冒充标准符合性结论。",
+                f"中文盲符方距 {cell_pitch:.2f} mm（净空 {cell_gap:.2f} mm）；落在 5.1–6.8 mm 标准区间上限内。",
             )
         )
     else:
@@ -609,6 +608,42 @@ def check_plate(
                 STATUS_PASS,
                 f"{cell_pitch:.2f} mm",
                 f"UEB 盲符方距 {cell_pitch:.2f} mm（净空 {cell_gap:.2f} mm）；含 0.5 mm 打印补偿，仍在 6.8 mm 上限内。",
+            )
+        )
+
+    # Line pitch is the vertical distance between two braille rows that share
+    # a horizontal span.  Rows in separate columns may sit at any height.
+    braille_rows: list[tuple[float, float, float]] = []
+    for feature in layout.features:
+        for primitive in feature.primitives:
+            if primitive.kind != "braille" or not primitive.text:
+                continue
+            x, y = primitive.points[0]
+            braille_rows.append((x, y, x + tactile_braille.width(primitive.text)))
+    min_line_pitch = float("inf")
+    for index, (x0, y0, right0) in enumerate(braille_rows):
+        for x1, y1, right1 in braille_rows[index + 1:]:
+            if y0 == y1 or right0 <= x1 or right1 <= x0:
+                continue
+            min_line_pitch = min(min_line_pitch, abs(y1 - y0))
+    if min_line_pitch == float("inf"):
+        report.checks.append(Check("braille.line_pitch", STATUS_NA, "n/a", "本图没有两行需要比较的盲文"))
+    elif min_line_pitch >= 10.0 - 1e-6:
+        report.checks.append(
+            Check(
+                "braille.line_pitch",
+                STATUS_PASS,
+                f"{min_line_pitch:.2f} mm",
+                "重叠盲文行距不低于 GB/T 39758 / ISO 17049 的 10 mm 下界",
+            )
+        )
+    else:
+        report.checks.append(
+            Check(
+                "braille.line_pitch",
+                STATUS_FAIL,
+                f"{min_line_pitch:.2f} mm",
+                "两行盲文在水平方向重叠但行距低于 10 mm",
             )
         )
 

@@ -164,14 +164,19 @@ def write_legend_svg(layout: LayoutResult, path: str | Path) -> Path:
 
 CARD_TITLE = "触觉图例"
 CARD_BASE_THICKNESS_MM = 1.2
-CARD_DOT_HEIGHT_MM = 0.8
+# Dot height 0.6 mm sits inside the 0.3-0.7 mm range of GB/T 39758-2021 /
+# ISO 17049:2013; the plate and document braille already use the same value.
+CARD_DOT_HEIGHT_MM = 0.6
 CARD_MARGIN_MM = 6.0
 CARD_INDEX_X_MM = 8.0
 CARD_BRAILLE_X_MM = 18.0
 CARD_MARK_BRAILLE_X_MM = 26.0
-CARD_LINE_STEP_MM = 8.0
-CARD_ROW_GAP_MM = 1.6
-CARD_FOOTER_Y_MM = 126.0
+# Line pitch 10.0 mm is the lower bound of the 10-15 mm braille line spacing.
+# Entries carry no extra row gap, so every braille line on the card is exactly
+# 10 mm from the next and the whole A6 sheet still fits.
+CARD_LINE_STEP_MM = 10.0
+CARD_ROW_GAP_MM = 0.0
+CARD_FOOTER_Y_MM = 134.0
 
 CARD_TEXT_WIDTH_MM = WIDTH_MM - 2 * CARD_MARGIN_MM
 CARD_NAME_WIDTH_MM = WIDTH_MM - CARD_BRAILLE_X_MM - CARD_MARGIN_MM
@@ -327,8 +332,10 @@ def build_legend_card_layout(layout: LayoutResult) -> LayoutResult:
             y += max(1, len(lines)) * CARD_LINE_STEP_MM + CARD_ROW_GAP_MM
 
     footer = builder.feature("card_footer", "footer")
-    builder.braille(footer, CARD_INDEX_X_MM, CARD_FOOTER_Y_MM, "触摸学习")
-    builder.braille(footer, CARD_INDEX_X_MM, CARD_FOOTER_Y_MM + 7.0, "单位毫米")
+    # One footer line keeps every braille line on a single 10 mm pitch; two
+    # stacked lines would overrun the A6 height once the entry rows are spaced
+    # at the standard minimum.
+    builder.braille(footer, CARD_INDEX_X_MM, CARD_FOOTER_Y_MM, "单位毫米")
 
     return LayoutResult(
         diagram=layout.diagram,

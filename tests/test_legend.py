@@ -122,7 +122,8 @@ class TactileCardTests(unittest.TestCase):
         bounds = written.bounds()
         self.assertAlmostEqual(bounds[3] - bounds[0], 105.0, places=3)
         self.assertAlmostEqual(bounds[4] - bounds[1], 148.0, places=3)
-        self.assertAlmostEqual(bounds[5] - bounds[2], 2.0, places=3)
+        # 1.2 mm base plate + 0.6 mm braille dot height.
+        self.assertAlmostEqual(bounds[5] - bounds[2], 1.8, places=3)
 
 
 class BrailleMapTests(unittest.TestCase):

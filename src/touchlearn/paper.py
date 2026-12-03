@@ -66,7 +66,7 @@ def is_custom(value: object) -> bool:
 # Braille geometry used only to estimate layout demand before the plate is
 # built.  The real dots come from cnbraille; this module must not import it to
 # avoid a cycle through layout code.
-BRAILLE_LINE_MM = 8.6          # cell height 6.8 plus one line gap 1.8
+BRAILLE_LINE_MM = 12.0         # 10-15 mm standard line pitch, matches document.py
 BRAILLE_SIDE_MM = 14.0         # two 6 mm margins plus breathing room
 BRAILLE_HEADER_MM = 42.0       # title row, QR reserve and footer
 BRAILLE_COLUMN_GAP_MM = 6.0    # slack between the widest label and the edge

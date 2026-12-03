@@ -9,7 +9,7 @@ or a textbook paragraph, the plate needs a document model:
 * wrapping at word boundaries to the exact number of cells the sheet holds;
 * a 2-cell first-line indent for every paragraph (GF 0019 layout convention);
 * a 12 mm line pitch, inside the 10-15 mm band published for GB/T 39758 /
-  ISO 17049 and much airier than the 8.6 mm used by the old scene labels;
+  ISO 17049 and airier than the 10 mm lower bound used by scene labels;
 * pagination with a running header, page number, QR zone and footer rule;
 * a deterministic text sanitiser, because a model may emit a percent sign or
   an ASCII bracket that the checked braille tables do not carry.
@@ -46,7 +46,11 @@ CELL_HEIGHT_MM = cnbraille.CELL_HEIGHT_MM
 # leaves 5.2 mm of clear space between two 6.8 mm rows.
 LINE_PITCH_MM = 12.0
 INDENT_CELLS = 2
-HEADER_GAP_MM = 2.0
+# Title and subtitle are two braille rows on page one.  A 3.2 mm gap on top of
+# the 6.8 mm cell height puts their baselines exactly 10 mm apart, the lower
+# bound of the 10-15 mm line pitch in GB/T 39758-2021 / ISO 17049:2013.  A
+# 2.0 mm gap would have stacked them 8.8 mm apart.
+HEADER_GAP_MM = 3.2
 RULE_AFTER_HEADER_MM = 3.0
 BODY_GAP_MM = 4.0
 FOOTER_RESERVE_MM = 44.0
@@ -59,7 +63,14 @@ FIGURE_MIN_HEIGHT_MM = 40.0
 FIGURE_MAX_HEIGHT_MM = 160.0
 FIGURE_DEFAULT_HEIGHT_MM = 80.0
 FIGURE_GAP_MM = 2.0
-FIGURE_CAPTION_GAP_MM = 2.0
+# The caption is a braille row, and an in-figure label can sit on the bottom
+# edge of the drawing box.  A 3.2 mm gap on top of the 6.8 mm cell height keeps
+# caption and label at least 10 mm apart, the standard line-pitch lower bound.
+FIGURE_CAPTION_GAP_MM = 3.2
+# The first body row after a figure is also a braille row.  The trailing gap
+# must likewise reach 10 mm from the last caption row, not the generic 2 mm
+# decorative gap.  The old 2 mm left the two rows 8.8 mm apart.
+FIGURE_AFTER_MM = 3.2
 
 BLOCK_TYPES = {
     "heading",
@@ -933,7 +944,7 @@ def _line_height(line: TextLine) -> float:
             # The last caption row only needs one cell height; extra rows are
             # full 12 mm braille pitches so the reader can separate them.
             caption_height = FIGURE_CAPTION_GAP_MM + (rows - 1) * LINE_PITCH_MM + CELL_HEIGHT_MM
-        return FIGURE_GAP_MM + line.height_mm + caption_height + FIGURE_GAP_MM
+        return FIGURE_GAP_MM + line.height_mm + caption_height + FIGURE_AFTER_MM
     return LINE_PITCH_MM
 
 
@@ -1548,7 +1559,10 @@ def build_document_layout(diagram: Any) -> Any:
     page_feature = builder.feature("page_number", "text")
     builder.braille(page_feature, margin + 0.5, height - MARGIN_MM - 7.0, page_text)
     brand = builder.feature("brand", "text")
-    builder.braille(brand, margin + 0.5, height - MARGIN_MM - 15.5, "触摸学习")
+    # The brand sits one 10 mm line pitch above the page number, the lower
+    # bound of the GB/T 39758-2021 / ISO 17049:2013 band.  The older 8.5 mm
+    # offset pressed the two rows too close for a fingertip to separate.
+    builder.braille(brand, margin + 0.5, height - MARGIN_MM - 17.0, "触摸学习")
     if page_text and cnbraille.cell_count(page_text) * CELL_PITCH_MM > qr_rect[0] - margin - 4.0:
         warnings.append("页脚页码接近二维码预留区，请核对预览。")
 

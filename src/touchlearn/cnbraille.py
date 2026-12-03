@@ -135,11 +135,27 @@ OMIT_TONE: dict[str, int] = {
 }
 
 # 10.2.5 / 10.2.6: explicit exceptions that keep or change the omitted tone.
-# GF 0019 10.2.1–10.2.6 exceptions: these syllables keep the tone that the
-# ordinary rule would drop.  The zero-initial syllables (yi/er/wo/ye/you) only
-# have their *listed* tone omitted (see OMIT_SPECIAL); their other tones still
-# follow the 韵母自成音节省去声 rule, so e.g. 二 èr is a single cell.
-KEEP_TONE = {"tou2", "le4", "zi4", "e4", "wen4"}
+# KEEP_TONE holds the syllables whose tone must stay marked even though the
+# ordinary rule would drop it:
+#   10.2.2 tóu, 10.2.3 lè/zì, 10.2.6 ē/é/ě/è, 10.2.8 wèn (点位参照)
+#   10.2.5 yì/èr/wò/yè/yòu  — the same zero-initial set as OMIT_SPECIAL but with
+#   the fourth tone.  10.2.5 omits only yī/ér/wǒ/yě/yǒu; the fourth-tone forms
+#   keep their tone, so 二 èr is two cells and 沃 wò is not bare.
+KEEP_TONE = {
+    "tou2",
+    "le4",
+    "zi4",
+    "e1",
+    "e2",
+    "e3",
+    "e4",
+    "wen4",
+    "yi4",
+    "er4",
+    "wo4",
+    "ye4",
+    "you4",
+}
 OMIT_SPECIAL = {"yi1", "er2", "wo3", "ye3", "you3"}
 # 10.2.8 需要区分音义时保调：规则原例“再”。 在 zài stays unmarked, so this
 # has to be keyed by the character rather than by the syllable alone.
@@ -182,11 +198,14 @@ INITIAL_ORDER = sorted(INITIALS, key=len, reverse=True)
 
 DOT_DIAMETER_MM = 1.6
 DOT_SPACING_MM = 2.6
-# 6.4 mm pitch leaves a 2.2 mm clear gap between cells.  FDM printers with a
-# 0.4 mm nozzle can bridge that gap at 0.2 mm layers and merge neighbouring
-# cells, so the pitch carries 0.5 mm of extra clearance.  Dot spacing inside a
-# cell is unchanged because it is the parameter the standards actually cover.
-CELL_SPACING_MM = 6.9
+# Physical sizes are engineering choices, not GF 0019 numbers: the standard
+# fixes the 3x2 dot layout and cell order, not millimetres.  A cell is 4.2 mm
+# wide (dot pitch 2.6 mm + 1.6 mm dot), so the 6.8 mm centre pitch leaves a
+# 2.6 mm clear gap.  6.8 mm is the upper bound of the 5.1-6.8 mm braille cell
+# pitch in GB/T 39758-2021 / ISO 17049:2013, so the model stays inside the
+# published range; the earlier +0.1 mm FDM compensation took it out of range
+# and has been removed.
+CELL_SPACING_MM = 6.8
 CELL_WIDTH_MM = DOT_SPACING_MM + DOT_DIAMETER_MM
 CELL_HEIGHT_MM = 5.2 + DOT_DIAMETER_MM
 # Kept for callers that still pass it explicitly.  GF 0019 uses a blank cell
@@ -403,6 +422,16 @@ SHORTHAND: dict[str, tuple[tuple[int, ...], ...]] = {
 # same word and is 韵母自成音节 (zero initial).  “她” is not on that list.
 SHORTHAND_BLOCKED_BEFORE_ZERO_FINAL = frozenset({"的", "么", "你", "他", "它"})
 
+# GF 0019 9.4 “他、它”特殊拼写.  This is a spelling rule of its own, not an
+# abbreviation: whenever 他(tā) or 它(tā) is written without the 11.1
+# contraction, the standard still prints these fixed two-cell forms instead of
+# the three-cell 声母 + 韵母 + 声调 spelling.  她 is explicitly excluded by the
+# note under 9.4 and keeps the ordinary t + a + 阴平 spelling.
+FULL_SPECIAL: dict[str, tuple[tuple[int, ...], ...]] = {
+    "他": ((2, 3, 4, 5), (1,)),
+    "它": ((4,), (2, 3, 4, 5)),
+}
+
 # The contracted cell stands for the character in its reading.  的 in 的确
 # (díquè) or 目的 (mùdì) is a different morpheme and keeps its full spelling;
 # so does anyone reading the character with an unexpected tone base.
@@ -585,6 +614,12 @@ PUNCTUATION_CELLS: dict[str, tuple[tuple[int, ...], ...]] = {
     "’": ((4, 5), (4, 5)),
     "【": ((5, 6), (2, 3)),
     "】": ((5, 6), (2, 3)),
+    # 方括号 and 单书名号 come from the same §8 table as the round brackets:
+    # 方括号 (56,23)(56,23), 单书名号 (5,3)(6,2).
+    "［": ((5, 6), (2, 3)),
+    "］": ((5, 6), (2, 3)),
+    "〈": ((5,), (3,)),
+    "〉": ((6,), (2,)),
     "《": ((5,), (3, 6)),
     "》": ((3, 6), (2,)),
     "…": ((5,), (5,), (5,)),
@@ -759,6 +794,23 @@ def _word_pieces(items: list[tuple[str, str]], *, full_tone: bool = False) -> li
                     final=final,
                     tone=tone,
                     shorthand=True,
+                )
+            )
+            continue
+        # 9.4 fixes the printed form of 他/它 even when the 11.1 contraction is
+        # unavailable (full_tone, or 11.2 blocking before a zero-initial
+        # syllable).  Without this the fallback emits the generic t + a + 阴平
+        # spelling and prints one cell too many.
+        if character in FULL_SPECIAL and body == "ta" and tone == 1:
+            pieces.append(
+                Piece(
+                    "han",
+                    character,
+                    FULL_SPECIAL[character],
+                    pinyin=reading,
+                    initial=initial,
+                    final=final,
+                    tone=tone,
                 )
             )
             continue

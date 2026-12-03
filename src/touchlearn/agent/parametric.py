@@ -518,7 +518,9 @@ def _footer(
         builder.braille(feature, x, height - margin - 7.0, brand)
 
     # Lines stack upward from just above the brand; y is the top of a row.
-    baseline = height - margin - 15.5
+    # The last braille row sits 10 mm above the brand, the standard lower bound
+    # of the 10-15 mm line pitch, so no two braille rows are closer than that.
+    baseline = height - margin - 17.0
     for text in text_lines[:2]:
         value = "".join(character for character in str(text).upper() if character in _ALLOWED).strip()
         if not value:
@@ -531,7 +533,7 @@ def _footer(
         builder.text(feature, x, baseline, value, text_height)
         baseline -= text_height + 1.8
 
-    step = tactile_braille.height("中") + 1.8
+    step = 10.0
     valid: list[str] = []
     for text in braille_lines[:3]:
         value = _chinese_label(text, max_chars=28)
@@ -1395,7 +1397,7 @@ def build_robot_layout(diagram: Diagram) -> LayoutResult:
     if tactile_braille.safe_text(subtitle_zh):
         subtitle_width = tactile_braille.width(subtitle_zh)
         if subtitle_width <= width - 2 * margin:
-            builder.braille(subtitle, (width - subtitle_width) / 2.0, margin + 10.5, subtitle_zh)
+            builder.braille(subtitle, (width - subtitle_width) / 2.0, margin + 12.0, subtitle_zh)
 
     # Raw bounds in robot coordinates (y up).
     raw_min_x = -spec.base_width / 2.0

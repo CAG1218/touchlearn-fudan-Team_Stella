@@ -428,10 +428,24 @@ ROADMAP_ITEM_LIMIT = 4
 # Larger sheets keep the same physical row pitch, so the timeline is nudged
 # right to stay visually centred instead of hugging the left edge.
 ROADMAP_X_OFFSET = {"A5": 0.0, "A4": 4.0, "A3": 10.0}
-# Rows that fit at the 8.6 mm minimum pitch (92 normalized units of content).
-ROADMAP_ROW_CAPACITY = {"A5": 14, "A4": 24, "A3": 10**6}
-# An A3 content box holds about 28 rows at that pitch.
+# The roadmap maps 92 normalised units onto the sheet's content box, so the
+# physical pitch is 92 * box_height / 100 / row_count.  A fixed row count per
+# paper is not enough: the 0.8-row inter-stage gap is part of row_count, and
+# ignoring it put A5 at 8.78 mm for a four-stage board.  Select by the actual
+# pitch instead.
+ROADMAP_MIN_PITCH_MM = 10.0
+# A3 is the last resort.  Its 347.5 mm content box keeps 28 rows at 10.5 mm
+# even with three inter-stage gaps, so the tail is trimmed here, never by
+# shrinking the dots.
 ROADMAP_MAX_LINES = 28
+
+
+def _roadmap_pitch_mm(sheet: str, rows: float) -> float:
+    if rows <= 0:
+        return float("inf")
+    width, height = paper_size(sheet)
+    box_height = height - 38.0 - 6.0 - 28.5
+    return 92.0 * box_height / 100.0 / rows
 
 
 def _roadmap_clean(value: Any, limit: int) -> str:
@@ -630,14 +644,21 @@ def normalize_roadmap(raw: Any, *, fallback_title: str = "") -> tuple[dict[str, 
     gap = 0.8
     sheet = "A3"
     prepared: list[dict[str, Any]] = []
-    # Smallest sheet whose rows still clear the 8.6 mm pitch.  Trying them in
-    # order lets an item wrap onto a second row instead of forcing A3 for a
-    # few tenths of a millimetre.
+    # Smallest sheet whose rows still clear the 10 mm standard line pitch.
+    # Trying them in order lets an item wrap onto a second row instead of
+    # forcing A3 for a few tenths of a millimetre.
     for candidate in ("A5", "A4", "A3"):
         scratch: list[str] = []
         candidate_rows = wrap(candidate, scratch)
         used = line_count(candidate_rows) + gap * max(0, len(candidate_rows) - 1)
-        if used <= ROADMAP_ROW_CAPACITY[candidate]:
+        if used and _roadmap_pitch_mm(candidate, used) >= ROADMAP_MIN_PITCH_MM - 1e-9:
+            sheet = candidate
+            prepared = candidate_rows
+            warnings.extend(scratch)
+            break
+        if candidate == "A3" and used:
+            # The fallback sheet still gets the content; the trim loop below
+            # removes tail items until 28 rows fit.  Never compress the pitch.
             sheet = candidate
             prepared = candidate_rows
             warnings.extend(scratch)
@@ -659,6 +680,11 @@ def normalize_roadmap(raw: Any, *, fallback_title: str = "") -> tuple[dict[str, 
         raise SceneError("路线图没有可读的阶段文字。")
 
     rows = lines + gap * max(0, len(prepared) - 1)
+    if _roadmap_pitch_mm(sheet, rows) < ROADMAP_MIN_PITCH_MM - 1e-6:
+        raise SceneError(
+            f"{sheet} 放不下这么多盲文行（行距会低于 {ROADMAP_MIN_PITCH_MM:.0f} mm）；"
+            "请删减阶段或要点后重试。"
+        )
     pitch = 92.0 / rows
     paper_hint = sheet if sheet != "A5" else ""
     geom = _roadmap_geometry(sheet)
@@ -801,6 +827,30 @@ def _next_paper(name: str) -> str:
     return PAPER_ORDER[index + 1] if index + 1 < len(PAPER_ORDER) else ""
 
 
+def min_braille_pitch_mm(layout: LayoutResult) -> float:
+    """Smallest vertical gap between two horizontally overlapping braille rows.
+
+    Braille rows that do not overlap in X are separate columns and may sit at
+    any height.  Two rows that do overlap must keep the 10 mm line-pitch lower
+    bound of GB/T 39758-2021 / ISO 17049:2013.  Returns ``inf`` when the layout
+    carries fewer than two such rows.
+    """
+    rows: list[tuple[float, float, float]] = []
+    for feature in layout.features:
+        for primitive in feature.primitives:
+            if primitive.kind != "braille" or not primitive.text:
+                continue
+            x, y = primitive.points[0]
+            rows.append((x, y, x + tactile_braille.width(primitive.text)))
+    worst = float("inf")
+    for index, (x0, y0, right0) in enumerate(rows):
+        for x1, y1, right1 in rows[index + 1:]:
+            if y0 == y1 or right0 <= x1 or right1 <= x0:
+                continue
+            worst = min(worst, abs(y1 - y0))
+    return worst
+
+
 def fit_scene_page(
     scene: dict[str, Any],
     build_payload: Any,
@@ -828,11 +878,30 @@ def fit_scene_page(
             item.startswith("label '") and "could not keep" in item
             for item in layout.warnings
         )
-        bigger = "" if explicit else _next_paper(paper)
-        if not crowded or not bigger:
+        # Explicit paper choice normally wins, but never at the cost of a
+        # sub-10 mm braille line pitch: a plate that cannot be read by touch
+        # is not a valid answer to "print this on A5".
+        tight = min_braille_pitch_mm(layout) < ROADMAP_MIN_PITCH_MM - 1e-6
+        bigger = _next_paper(paper)
+        # An explicit sheet still wins over a clearance warning: the user asked
+        # for A4 and the report records the warning.  A sub-10 mm line pitch is
+        # different in kind -- the plate would not be readable by touch -- so
+        # that alone may override the explicit choice.
+        if not tight and (not crowded or explicit):
+            return paper, payload, layout
+        if not bigger:
+            if tight:
+                raise SceneError(
+                    f"{paper} 放不下 10 mm 行距的盲文行；请改用更大纸张或删减文字。"
+                )
             return paper, payload, layout
         if warnings is not None:
-            warnings.append(f"{paper} 上中文盲文标注无法保持 2 mm 净空，已自动改用 {bigger}。")
+            if tight:
+                warnings.append(
+                    f"{paper} 上的盲文行距会低于 10 mm，已自动改用 {bigger}。"
+                )
+            else:
+                warnings.append(f"{paper} 上中文盲文标注无法保持 2 mm 净空，已自动改用 {bigger}。")
         paper = bigger
 
 
@@ -1022,10 +1091,13 @@ def build_scene_layout(diagram: Diagram) -> LayoutResult:
         # numbered block labels.
         subtitle_feature = builder.feature("subtitle", "label", label=subtitle_zh)
         line = subtitle_lines[0]
+        # Title sits at margin + 2 mm; a 12 mm offset puts the two rows one
+        # full 10 mm line pitch apart, the standard lower bound.  The old
+        # 11.5 mm offset stacked them 9.5 mm apart.
         builder.braille(
             subtitle_feature,
             (width - tactile_braille.width(line)) / 2.0,
-            margin + 11.5,
+            margin + 12.0,
             line,
         )
 
@@ -1068,6 +1140,12 @@ def build_scene_layout(diagram: Diagram) -> LayoutResult:
     # a later block.  The title band and the footer/QR band are reserved.
     reserved = [(0.0, 0.0, width, 28.5), (0.0, height - 38.0, width, 38.0)]
     for index, block, feature in block_features:
+        # A block that already carries its own braille rows (roadmap headings
+        # and items) opts out of the extra marker label.  The embedded-figure
+        # path honoured this flag but the full-page path did not, so a roadmap
+        # drew its stage name twice and the duplicate landed on the next row.
+        if block.get("show_label") is False:
+            continue
         # Only the Arabic index is raised; the block name travels in Chinese
         # braille, because a Latin word has no tactile letter shape.
         # The block number is standard raised print; the Chinese name is

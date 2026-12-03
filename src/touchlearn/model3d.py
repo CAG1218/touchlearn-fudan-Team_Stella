@@ -49,7 +49,10 @@ Point2 = tuple[float, float]
 DEFAULT_BASE_RADIUS_MM = 102.0
 BASE_THICKNESS_MM = 5.0
 ORBIT_HEIGHT_MM = 1.2
-BRAILLE_DOT_HEIGHT_MM = 0.8
+# 0.6 mm sits inside the 0.3-0.7 mm braille dot-height range of
+# GB/T 39758-2021 / ISO 17049:2013, matching the flat plate and document
+# geometry instead of the old 0.8 mm relief value.
+BRAILLE_DOT_HEIGHT_MM = 0.6
 SUPPORT_RADIUS_MM = 1.8
 BUILD_VOLUME_MM = (220.0, 220.0, 250.0)
 SHAPE_NAMES = {
@@ -65,9 +68,11 @@ SHAPE_NAMES = {
 }
 SUPPORTED_SHAPES = frozenset(SHAPE_NAMES)
 MAX_PARTS = 12
-# A braille line is 6.8 mm high; a legend row needs one line plus clearance.
+# A braille line is 6.8 mm high.  The 10 mm row pitch is the lower bound of
+# the 10-15 mm braille line spacing in GB/T 39758-2021 / ISO 17049:2013, so
+# consecutive legend rows stay readable by touch.
 BRAILLE_LINE_MM = 6.8
-LEGEND_ROW_MM = 8.0
+LEGEND_ROW_MM = 10.0
 
 # Real equatorial radii relative to Earth.  They are used only for ordering and
 # for the compression formula; the printed radii are in the catalogue below.
@@ -1143,7 +1148,7 @@ def _solar_system_mesh(spec: dict[str, Any]) -> Model3DResult:
     # at least thick enough for one line of braille on its rim.
     base_thickness = max(10.0, float(base.get("thickness_mm") or BASE_THICKNESS_MM))
     top = base_thickness
-    # The braille dots on the far rim add 0.8 mm, so the tab is 15 mm rather
+    # The braille dots on the far rim add 0.6 mm, so the tab is 15 mm rather
     # than 16 mm deep to keep the whole model inside a 220 mm build volume.
     tab_front = -(base_radius + 15.0)
 

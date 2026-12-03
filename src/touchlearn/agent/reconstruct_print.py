@@ -44,11 +44,11 @@ MAX_LEGEND_LABELS = 6
 # The front plaque carries the title in one, two or three braille lines.  A
 # six-character title on the smallest base needs three 2-character lines.
 MAX_TITLE_LINES = 3
-# Two braille lines need a fingertip-wide gap; the 1.8 mm matches the flat
-# plate.  A three-line title only has room for the 1.2 mm print clearance.
-BRAILLE_LINE_GAP_MM = 1.8
-THREE_LINE_GAP_MM = 1.2
-PLAQUE_DEPTH_MM = 26.0
+# Braille lines are set on the 10 mm lower bound of the 10-15 mm line pitch in
+# GB/T 39758-2021 / ISO 17049:2013.  A 3-line block is 2 * 10 + 6.8 = 26.8 mm,
+# so the plaque is 30 mm deep to keep 1.5 mm of relief-free border around it.
+TITLE_LINE_PITCH_MM = 10.0
+PLAQUE_DEPTH_MM = 30.0
 
 
 @dataclass
@@ -248,7 +248,7 @@ def compose_printable(
         )
 
     # Work out how wide the tab must be before building the base.  The legend
-    # never shrinks the 1.6/0.8 mm braille dots; it gets more columns instead.
+    # never shrinks the 1.6 mm dots / 0.6 mm height; it gets more columns instead.
     tab_extra = 52.0 if plan.base == "rounded_rect" else TAB_EXTRA_MM
     tab_front = -(base_radius + tab_extra)
     join_y = (-base_radius * 0.81 + 2.0) if plan.base == "rounded_rect" else (-0.68 * base_radius)
@@ -295,9 +295,8 @@ def compose_printable(
     # user typed.  A four-character title becomes two balanced lines, which
     # also makes the cell groups much easier to inspect by eye.
     title_lines, title_truncated = _wrap_braille(title_text, plaque_width - 6.0)
-    line_gap = THREE_LINE_GAP_MM if len(title_lines) >= 3 else BRAILLE_LINE_GAP_MM
-    line_step = cnbraille.height() + line_gap
-    block_height = len(title_lines) * cnbraille.height() + (len(title_lines) - 1) * line_gap
+    line_step = TITLE_LINE_PITCH_MM
+    block_height = (len(title_lines) - 1) * line_step + cnbraille.height()
     first_line_y = plaque_front + max(1.5, (plaque_depth - block_height) / 2.0)
     for line_index, line in enumerate(title_lines):
         line_width = cnbraille.width(line)

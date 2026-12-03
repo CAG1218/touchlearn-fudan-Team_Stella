@@ -134,18 +134,18 @@ class ReconstructionTitleOrderTests(unittest.TestCase):
         self.assertEqual(lines, ["网球", "拍柄"])
         self.assertEqual(len(title_seen), 2)
         self.assertGreater(title_seen[0][1], title_seen[1][1])
-        self.assertAlmostEqual(result.meta["braille"]["title_line_pitch_mm"], 6.8 + 1.8)
+        self.assertAlmostEqual(result.meta["braille"]["title_line_pitch_mm"], 10.0)
         for _text, _y, z0, z1 in title_seen:
             self.assertAlmostEqual(z1 - z0, reconstruct_print.BRAILLE_DOT_HEIGHT_MM + 0.1)
 
-    def test_three_line_title_uses_the_tight_pitch(self) -> None:
+    def test_three_line_title_keeps_the_same_standard_pitch(self) -> None:
         result, seen = self._compose(["网", "球", "拍柄"])
         lines = result.meta["braille"]["title_lines"]
         self.assertEqual(lines, ["网", "球", "拍柄"])
         self.assertEqual(len(seen), 3)
         ys = [item[1] for item in seen]
         self.assertEqual(ys, sorted(ys, reverse=True))
-        self.assertAlmostEqual(result.meta["braille"]["title_line_pitch_mm"], 6.8 + 1.2)
+        self.assertAlmostEqual(result.meta["braille"]["title_line_pitch_mm"], 10.0)
 
 
 class FlatPlateFooterTests(unittest.TestCase):
@@ -170,6 +170,11 @@ class FlatPlateFooterTests(unittest.TestCase):
         )
         ys = [primitive.points[0][1] for primitive in ordered]
         self.assertEqual(ys, sorted(ys))
+        # Every consecutive pair, including the brand line below the legend,
+        # keeps the 10 mm standard line pitch.
+        all_ys = sorted(primitive.points[0][1] for primitive in lines)
+        for upper, lower in zip(all_ys, all_ys[1:]):
+            self.assertAlmostEqual(lower - upper, 10.0)
 
 
 if __name__ == "__main__":

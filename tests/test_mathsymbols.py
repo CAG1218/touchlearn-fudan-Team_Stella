@@ -73,7 +73,8 @@ class MathSymbolTests(unittest.TestCase):
         ]
         self.assertEqual(cells, expected)
         self.assertEqual(len(cells), 19)
-        self.assertAlmostEqual(tactile_braille.width("y=x·x-2x-3"), 128.4, places=6)
+        # 19 cells at the 6.8 mm pitch: 18 * 6.8 + 4.2 mm.
+        self.assertAlmostEqual(tactile_braille.width("y=x·x-2x-3"), 126.6, places=6)
 
     def test_unsupported_symbols_fail_closed(self) -> None:
         # 括号、乘方号、函数号没有可核对的公开点表，必须报错而不是猜。
@@ -84,7 +85,7 @@ class MathSymbolTests(unittest.TestCase):
 
     def test_dot_diameter_follows_the_maths_code(self) -> None:
         # A pure-ASCII equation still belongs to the Chinese plate, so it must
-        # use the Chinese 1.6 mm dots and 6.9 mm cell pitch, not UEB.
+        # use the Chinese 1.6 mm dots and 6.8 mm cell pitch, not UEB.
         self.assertTrue(tactile_braille.uses_chinese_code("y=x·x-2x-3"))
         self.assertAlmostEqual(
             tactile_braille.dot_diameter("y=x·x-2x-3"),

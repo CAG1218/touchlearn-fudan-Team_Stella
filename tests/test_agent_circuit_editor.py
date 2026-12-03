@@ -42,6 +42,7 @@ from touchlearn.agent.scene_edit import (
 from touchlearn.agent.scene_svg import scene_to_svg
 from touchlearn.agent.accounts import AccountStore, AuthSettings
 from touchlearn.agent.server import AppState, Server
+from touchlearn import tactile_braille
 
 # A 1x1 transparent PNG.  The recognizer never decodes pixels in these tests
 # (the vision call is mocked); it only needs a real file on disk.
@@ -299,10 +300,14 @@ class SceneSvgTests(unittest.TestCase):
         body = svg.split("?>", 1)[-1]  # drop the XML declaration
         self.assertNotIn("?", body)
         self.assertNotIn("TOUCHLEARN", svg)
-        # The title braille is anchored at (37.4, 8.0) and the brand at
-        # (6.5, 197.0), exactly where build_scene_layout places them; the first
-        # dot of each line therefore lands half a dot further in.
-        self.assertIn('cx="38.2" cy="8.8"', svg)
+        # The title is centred on the 148 mm plate, so its origin follows the
+        # Chinese braille width (11 cells at the standard 6.8 mm cell pitch).
+        # The first dot sits half a dot diameter in from that origin.
+        title = compiled_scene().get("title_zh")
+        title_x = (148.0 - tactile_braille.width(title)) / 2.0
+        title_dot_x = title_x + tactile_braille.DOT_DIAMETER_MM / 2.0
+        self.assertIn(f'cx="{title_dot_x:.1f}" cy="8.8"', svg)
+        # The brand is left-aligned at (6.5, 197.0); its first dot lands at 7.3.
         self.assertIn('cx="7.3" cy="197.8"', svg)
         self.assertGreater(svg.count('r="0.8"'), 100)
 

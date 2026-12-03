@@ -12,6 +12,7 @@ from touchlearn.agent.scene import (
     fit_scene_page,
     generate_scene,
     match_template,
+    min_braille_pitch_mm,
     normalize_roadmap,
     normalize_scene,
     placeholder_marker,
@@ -91,8 +92,15 @@ class SceneTemplateTests(unittest.TestCase):
                 self.assertEqual(failures, [], msg=f"{entry['id']}: {[check.rule_id for check in failures]}")
                 self.assertTrue(report.printable)
                 self.assertTrue(mesh.stats()["watertight"])
-                # 每个图块一个编号标签，另加一条副标题标签。
-                self.assertEqual(len(layout.labels()), len(entry["scene"]["blocks"]) + 1)
+                # Every block that asks for a marker label gets one, plus the
+                # subtitle.  Blocks whose own primitives already spell the name
+                # in braille set show_label=False and must not be doubled.
+                expected = sum(
+                    1
+                    for block in entry["scene"]["blocks"]
+                    if block.get("show_label", True)
+                ) + 1
+                self.assertEqual(len(layout.labels()), expected, entry["id"])
 
     def test_figure_labels_stay_inside_embedded_rectangle(self) -> None:
         # Chinese braille runs three to six cells per word, so a label authored
@@ -252,6 +260,37 @@ class SceneTemplateTests(unittest.TestCase):
         failures = [check.rule_id for check in report.checks if check.status == STATUS_FAIL]
         self.assertEqual(failures, [])
         self.assertTrue(report.printable)
+
+    def test_roadmap_keeps_the_ten_mm_line_pitch(self) -> None:
+        scene, _ = normalize_roadmap(
+            {
+                "title": "TECH ROADMAP",
+                "title_zh": "技术路线图",
+                "stages": [
+                    {"heading": "需求分析", "items": ["明确目标", "梳理场景"]},
+                    {"heading": "总体架构", "items": ["模块划分", "接口定义"]},
+                    {"heading": "详细设计", "items": ["结构设计", "算法选型"]},
+                    {"heading": "原型验证", "items": ["制作样机", "测试迭代"]},
+                ],
+            },
+            fallback_title="技术路线图",
+        )
+        paper = scene.get("paper_hint") or "A5"
+        layout = build_layout(diagram_from_dict(diagram_for(scene, paper)))
+        self.assertGreaterEqual(min_braille_pitch_mm(layout), 10.0 - 1e-6)
+
+        # An explicit A5 cannot hold twelve roadmap rows at the standard
+        # pitch.  The plate must step up instead of compressing the rows.
+        warnings: list[str] = []
+        chosen, _, forced = fit_scene_page(
+            scene,
+            lambda size: diagram_for(scene, size),
+            requested="A5",
+            warnings=warnings,
+        )
+        self.assertNotEqual(chosen, "A5")
+        self.assertGreaterEqual(min_braille_pitch_mm(forced), 10.0 - 1e-6)
+        self.assertTrue(any("10 mm" in item for item in warnings), warnings)
 
     def test_roadmap_rejects_empty_stages(self) -> None:
         with self.assertRaises(SceneError):

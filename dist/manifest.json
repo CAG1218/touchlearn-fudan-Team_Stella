@@ -41,7 +41,7 @@
       "printability": "PASS",
       "stl": {
         "bytes": 697884,
-        "sha256": "a4dc0035b13d3f8d0404b94bf622bccab266497c64e559cd9618eca8d1c7d24c",
+        "sha256": "078fffe684752fa35cae49cda7c07d778d41c27e1e16648f7bfa5870112aa8a6",
         "triangles": 13956
       },
       "title": "Six-Axis Robot Arm",
@@ -77,19 +77,19 @@
           210.0,
           3.8
         ],
-        "triangles": 20880,
-        "volume_mm3": 94956.909,
+        "triangles": 21000,
+        "volume_mm3": 94959.456,
         "watertight": true
       },
       "printability": "PASS",
       "stl": {
-        "bytes": 1044084,
-        "sha256": "47c6c6e08ee5989caaabf13f707cdd64bb515aed09a6d38f35378efa6f6751b0",
-        "triangles": 20880
+        "bytes": 1050084,
+        "sha256": "7b63840673e0a844f0a5ae86dfab0e7ed45852bcbc0ec297e1604f0744db8de9",
+        "triangles": 21000
       },
       "title": "Quadratic Function",
       "title_zh": "二次函数 y=x²-2x-3 图像"
     }
   ],
-  "tool": "touchlearn 0.6.0"
+  "tool": "touchlearn 0.6.1"
 }

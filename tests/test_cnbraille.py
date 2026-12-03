@@ -24,11 +24,13 @@ class ChineseBrailleTests(unittest.TestCase):
         self.assertEqual(cnbraille.encode_syllable("di4").cells, ((1, 4, 5), (2, 4)))
 
     def test_width_and_dot_centres_are_physical(self) -> None:
-        self.assertAlmostEqual(cnbraille.width("地球"), 24.9, places=3)
-        # 0.5 mm of extra print clearance beyond the 4.2 mm cell width; FDM
-        # bridging was fusing neighbouring cells at the old 2.2 mm gap.
-        self.assertGreaterEqual(
-            cnbraille.CELL_SPACING_MM - cnbraille.CELL_WIDTH_MM, 2.7 - 1e-9
+        # 4 cells at the 6.8 mm standard upper bound: 3 * 6.8 + 4.2 mm.
+        self.assertAlmostEqual(cnbraille.width("地球"), 24.6, places=3)
+        # The 6.8 mm cell pitch is the upper bound of the 5.1-6.8 mm range in
+        # GB/T 39758-2021 / ISO 17049:2013; it leaves a 2.6 mm clear gap
+        # between 4.2 mm-wide cells.
+        self.assertAlmostEqual(
+            cnbraille.CELL_SPACING_MM - cnbraille.CELL_WIDTH_MM, 2.6, places=6
         )
         dots = cnbraille.dot_centers("地", 0.0, 0.0)
         self.assertEqual(len(dots), 5)
@@ -82,29 +84,47 @@ class ChineseBrailleTests(unittest.TestCase):
         self.assertEqual(cnbraille.encode_syllable("ci4").cells, ((1, 4), (2, 3)))
         self.assertEqual(cnbraille.encode_syllable("shu4").cells, ((1, 5, 6), (1, 3, 6)))
         self.assertEqual(cnbraille.encode_syllable("wei4").cells, ((2, 4, 5, 6),))
-        # 韵母自成音节去声省写，但 3.2.1 的 è 和 3.2.6 的“再”例外。
-        # 二 èr 不在例外表里，按 2.4 省去声；ér 才是 3.1.5 的省第二声。
-        self.assertEqual(cnbraille.encode_syllable("er4").cells, ((1, 2, 3, 5),))
+        # 韵母自成音节去声省写（10.2.4），但 10.2.5 的 èr 和 10.2.6 的 è 例外。
+        # 二 èr 在“不省写”表里，必须带第四声符号，不能只写 er 本身。
+        self.assertEqual(cnbraille.encode_syllable("er4").cells, ((1, 2, 3, 5), (2, 3)))
         self.assertEqual(len(cnbraille.encode_syllable("ai4").cells), 1)
         self.assertEqual(cnbraille.encode_text("再"), [(1, 3, 5, 6), (2, 4, 6), (2, 3)])
         self.assertEqual(cnbraille.encode_text("在"), [(1, 3, 5, 6), (2, 4, 6)])
 
     def test_zero_initial_syllables_follow_their_own_tone_rule(self) -> None:
-        # 3.1 只省列出的那个声调（我/也/有省三声、一省一声、儿省二声）；
-        # 其余声调仍按 2.4 省去声，所以 二/亿/卧 都是单方。
+        # 10.2.5 只省 yī/ér/wǒ/yě/yǒu 的声调；对应的去声 yì/èr/wò/yè/yòu
+        # 明确“不省写”，所以它们必须保留去声符号（两方而不是一方）。
         self.assertEqual(len(cnbraille.encode_syllable("wo3").cells), 1)
         self.assertEqual(len(cnbraille.encode_syllable("er2").cells), 1)
         self.assertEqual(len(cnbraille.encode_syllable("yi1").cells), 1)
-        self.assertEqual(len(cnbraille.encode_syllable("er4").cells), 1)
-        self.assertEqual(len(cnbraille.encode_syllable("yi4").cells), 1)
-        # 3.2.6 原例“问”保留声调，以便提供点位参照。
+        for syllable in ["er4", "yi4", "wo4", "ye4", "you4"]:
+            with self.subTest(syllable=syllable):
+                self.assertEqual(len(cnbraille.encode_syllable(syllable).cells), 2)
+                self.assertEqual(cnbraille.encode_syllable(syllable).cells[-1], (2, 3))
+        # 10.2.8 原例“问”保留声调，以便提供点位参照。
         self.assertEqual(cnbraille.encode_syllable("wen4").cells, ((2, 5), (2, 3)))
 
     def test_adjacent_syllabic_initial_keeps_tone(self) -> None:
-        # GF 0019 3.2.5：声母自成音节后接韵母自成音节时，前一首节不省调。
+        # GF 0019 10.2.7：声母自成音节后接韵母自成音节时，前一首节不省调。
         rows = cnbraille.describe_text("慈爱")
         self.assertEqual(rows[0]["pinyin"], "ci2")
         self.assertEqual(rows[0]["cells"][-1], [2])
+
+    def test_tenth_rule_examples_keep_and_omit_the_right_tone(self) -> None:
+        # 10.2.5 原文示例：沃 wò 不省写；也许 yěxǔ 的 yě 省写；
+        # 有益 yǒuyì 的 yì 不省写；二维码 èrwéimǎ 的 èr 不省写。
+        self.assertEqual(cnbraille.encode_text("沃"), [(1, 3, 5), (2, 3)])
+        self.assertEqual(cnbraille.encode_text("也")[0], (1, 5))
+        self.assertEqual(cnbraille.encode_text("益"), [(2, 4), (2, 3)])
+        self.assertEqual(cnbraille.encode_text("二维码")[:2], [(1, 2, 3, 5), (2, 3)])
+
+    def test_section_9_4_special_spelling_for_ta(self) -> None:
+        # 9.4：他(tā) 写作 ⠞⠁，它(tā) 写作 ⠈⠞，她 按普通规则写三方。
+        self.assertEqual(cnbraille.encode_text("他", full_tone=True), [(2, 3, 4, 5), (1,)])
+        self.assertEqual(cnbraille.encode_text("它", full_tone=True), [(4,), (2, 3, 4, 5)])
+        self.assertEqual(
+            cnbraille.encode_text("她", full_tone=True), [(2, 3, 4, 5), (3, 5), (1,)]
+        )
 
     def test_chinese_punctuation_uses_gf0019_cells(self) -> None:
         # §8 uses the Chinese punctuation table, not UEB.  Most marks take two
@@ -115,6 +135,9 @@ class ChineseBrailleTests(unittest.TestCase):
         self.assertEqual(cnbraille.encode_text("？"), [(5,), (3,)])
         self.assertEqual(cnbraille.encode_text("！"), [(5, 6), (2,)])
         self.assertEqual(cnbraille.encode_text("……"), [(5,), (5,), (5,)])
+        # §8 同一张表里的方括号与单书名号。
+        self.assertEqual(cnbraille.encode_text("［］"), [(5, 6), (2, 3), (5, 6), (2, 3)])
+        self.assertEqual(cnbraille.encode_text("〈〉"), [(5,), (3,), (6,), (2,)])
 
     def test_decode_sheet_matches_printed_cells(self) -> None:
         # braille_map.md 必须和实际点阵逐格一致，否则图上的点与对照表会对不上。
@@ -142,11 +165,12 @@ class ChineseBrailleTests(unittest.TestCase):
 
     def test_shorthand_is_blocked_before_a_zero_initial_syllable(self) -> None:
         # §11.2：的、么、你、他、它 后面连写韵母自成的音节时不能简写。
-        # 他的“他”简写成一方 ⠞；被阻断时必须回到 t+a 两方全拼。
-        full = list(cnbraille.encode_syllable("ta1").cells)
-        self.assertEqual(len(full), 3)
-        self.assertEqual(cnbraille.encode_text("他用")[: len(full)], full)
+        # 他 的简写是一方 ⠞；被阻断后必须改用 §9.4 的固定两方拼写 ⠞⠁，
+        # 而不是把 t+a+阴平 三方原样写出来。
         self.assertEqual(cnbraille.encode_text("他"), [(2, 3, 4, 5)])
+        self.assertEqual(cnbraille.encode_text("他用")[:2], [(2, 3, 4, 5), (1,)])
+        self.assertEqual(cnbraille.encode_text("它"), [(4,), (2, 3, 4, 5)])
+        self.assertEqual(cnbraille.encode_text("它用")[:2], [(4,), (2, 3, 4, 5)])
         # 么 在“怎么”里简写，在“怎么样”里因为后面是零声母的“样”必须全拼。
         # 不能直接断言 (1, 3, 4) 不在结果里：全拼的 m 声母恰好也是 ⠍，
         # 只有“占两方、第二方是 e 韵母”才能证明它是全拼。
@@ -168,9 +192,12 @@ class ChineseBrailleTests(unittest.TestCase):
         self.assertNotIn((), cnbraille.encode_text("它们是"))
 
     def test_full_tone_disables_the_shorthand(self) -> None:
+        # full_tone 只关闭 §11.1 简写；§9.4 是独立拼写规则，他/它 仍然按固定
+        # 两方书写，不能退回 t+a+阴平 三方。她 不在 §9.4 内，保持普通拼写。
+        self.assertEqual(cnbraille.encode_text("他", full_tone=True), [(2, 3, 4, 5), (1,)])
+        self.assertEqual(cnbraille.encode_text("它", full_tone=True), [(4,), (2, 3, 4, 5)])
         self.assertEqual(
-            cnbraille.encode_text("他", full_tone=True),
-            list(cnbraille.encode_syllable("ta1", full_tone=True).cells),
+            cnbraille.encode_text("她", full_tone=True), [(2, 3, 4, 5), (3, 5), (1,)]
         )
         self.assertEqual(
             cnbraille.encode_text("的", full_tone=True),

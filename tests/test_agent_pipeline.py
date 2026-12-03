@@ -82,7 +82,7 @@ class AgentPipelineTests(unittest.TestCase):
         issues = validate_payload(diagram)
         self.assertFalse(has_errors(issues), msg=[issue.to_dict() for issue in issues])
 
-    def test_chinese_plate_reports_cell_pitch_print_clearance(self) -> None:
+    def test_chinese_plate_reports_cell_pitch_within_standard(self) -> None:
         draft = self.agent.analyze({"subject": "function", "expression": "x^2-2x-3", "paper": "A4"})
         with patch(
             "touchlearn.agent.agent.synthesize_speech", return_value=(False, "test environment", None)
@@ -92,9 +92,9 @@ class AgentPipelineTests(unittest.TestCase):
         report = json.loads((job_dir / "compliance.json").read_text(encoding="utf-8"))
         rules = {check["rule_id"]: check for check in report["checks"]}
         self.assertIn("braille.cell_pitch", rules)
-        self.assertEqual(rules["braille.cell_pitch"]["status"], "DEVIATION")
-        self.assertIn("6.90", rules["braille.cell_pitch"]["measured"])
-        self.assertIn("0.1 mm", rules["braille.cell_pitch"]["message"])
+        self.assertEqual(rules["braille.cell_pitch"]["status"], "PASS")
+        self.assertIn("6.80", rules["braille.cell_pitch"]["measured"])
+        self.assertIn("5.1–6.8", rules["braille.cell_pitch"]["message"])
         self.assertTrue(report["printable"])
 
     def test_robot_volume_nameplate_uses_chinese_braille(self) -> None:
@@ -152,7 +152,7 @@ class AgentPipelineTests(unittest.TestCase):
                 report = json.loads((job_dir / "compliance.json").read_text(encoding="utf-8"))
                 self.assertTrue(report["printable"])
 
-    def test_auto_paper_grows_past_a5_for_chinese_braille_labels(self) -> None:
+    def test_self_labelled_flowchart_fits_a5_without_duplicate_labels(self) -> None:
         draft = self.agent.analyze({"subject": "scene", "template": "flowchart"})
         self.assertTrue(draft["ready"])
         self.assertEqual(draft["fields"].get("paper"), "")
@@ -165,9 +165,11 @@ class AgentPipelineTests(unittest.TestCase):
         diagram = json.loads((job_dir / "diagram.json").read_text(encoding="utf-8"))
         paper = diagram["canvas"]["size"]
         self.assertIn(paper, PAPER_ORDER)
-        # Every block carries a Chinese braille label, so the automatic size
-        # has to leave A5 rather than crowd the 2 mm clearances.
-        self.assertGreater(PAPER_ORDER.index(paper), PAPER_ORDER.index("A5"))
+        # Each flowchart block already draws its name as a braille primitive.
+        # The old full-page pass ignored show_label=False and added a second
+        # marker label, which crowded A5 and forced the sheet up to A4.  With
+        # the duplicate suppressed, the same scene fits A5 on its real ink.
+        self.assertEqual(paper, "A5")
         report = json.loads((job_dir / "compliance.json").read_text(encoding="utf-8"))
         self.assertTrue(report["printable"])
         self.assertEqual(report["counts"].get("FAIL", 0), 0)

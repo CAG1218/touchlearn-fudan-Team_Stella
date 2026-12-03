@@ -24,7 +24,7 @@ from touchlearn.agent.document import (
 )
 from touchlearn.agent.documents import extract_document
 from touchlearn.agent.router import classify_request
-from touchlearn.agent.scene import TEMPLATES
+from touchlearn.agent.scene import TEMPLATES, min_braille_pitch_mm
 from touchlearn.agent.standards import STATUS_FAIL, check_plate
 from touchlearn.geometry import build_mesh
 from touchlearn.layout import build_layout
@@ -419,6 +419,22 @@ class DocumentLayoutTests(unittest.TestCase):
                 if primitive.kind == "braille" and primitive.text:
                     braille_cells += cnbraille.cell_count(primitive.text)
         self.assertGreater(braille_cells, 0)
+
+    def test_no_two_braille_rows_are_closer_than_ten_mm(self) -> None:
+        # Covers the header (title/subtitle), the footer (page number/brand)
+        # and the gap between an in-figure label and its caption.  All of them
+        # were once below the 10 mm standard line-pitch lower bound.
+        for spec in (practice_spec(), mixed_spec()):
+            result = typeset_document(spec, "A5")
+            for page in range(len(result.pages)):
+                layout = build_document_layout(
+                    document_diagram(spec, "A5", page, len(result.pages))
+                )
+                self.assertGreaterEqual(
+                    min_braille_pitch_mm(layout),
+                    10.0 - 1e-6,
+                    f"page {page + 1}",
+                )
 
     def test_second_page_uses_the_without_subtitle_capacity(self) -> None:
         spec = practice_spec()

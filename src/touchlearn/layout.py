@@ -276,9 +276,10 @@ class _Builder:
         footer = self.feature("footer", "footer")
         self.line(footer, ((8.0, 202.0), (18.0, 202.0)), 1.2)
         # Chinese braille only: raised Latin letters cannot be read by touch.
-        # Stack the two lines at the left so they stay clear of the QR zone.
+        # Stack the two lines at the left so they stay clear of the QR zone;
+        # the 10 mm step is the lower bound of the standard braille line pitch.
         self.braille(footer, 8.0, 182.0, "触摸学习")
-        self.braille(footer, 8.0, 190.5, "单位毫米")
+        self.braille(footer, 8.0, 192.0, "单位毫米")
 
     def qr_zone(self) -> None:
         feature = self.feature("qr_zone", "qr_zone")

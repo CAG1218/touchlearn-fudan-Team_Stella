@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-from .. import braille, font
+from .. import font
 from ..geometry import (
     Mesh,
     Point3,

@@ -267,17 +267,21 @@ def _label_svg(index: int, block: dict[str, Any], to_mm_x: Any, to_mm_y: Any) ->
         marker = (box[0], box[1])
     x = to_mm_x(float(marker[0]))
     y = to_mm_y(float(marker[1]))
-    label = str(block.get("label_zh") or block.get("label") or block.get("id") or "")
+    label = str(block.get("label_zh") or "").strip()
     radius = 2.6
     text_x = x + radius + 1.2
-    label_width = max(12.0, float(len(label)) * 2.5 + 2.0)
+    name_text = (
+        f'<text x="{_fmt(text_x)}" y="{_fmt(y)}" dominant-baseline="central" '
+        f'font-family="system-ui, sans-serif" font-size="3.2" fill="{COLORS["label"]}">{escape(label)}</text>'
+        if label
+        else ""
+    )
     return (
         f'<g class="scene-label" pointer-events="none">'
         f'<circle cx="{_fmt(x)}" cy="{_fmt(y)}" r="{_fmt(radius)}" fill="#ffffff" stroke="{COLORS["label"]}" stroke-width="0.6"/>'
         f'<text x="{_fmt(x)}" y="{_fmt(y)}" text-anchor="middle" dominant-baseline="central" '
         f'font-family="system-ui, sans-serif" font-size="3.1" fill="{COLORS["label"]}">{index}</text>'
-        f'<text x="{_fmt(text_x)}" y="{_fmt(y)}" dominant-baseline="central" '
-        f'font-family="system-ui, sans-serif" font-size="3.2" fill="{COLORS["label"]}">{escape(label)}</text>'
+        f'{name_text}'
         f'</g>'
     )
 
@@ -339,14 +343,23 @@ def scene_to_svg(scene: dict[str, Any], *, show_names: bool = False) -> str:
     def to_mm_y(value: float) -> float:
         return top + float(value) / 100.0 * height
 
+    title_zh = str(scene.get("title_zh") or "触觉示意图")
+    block_names = "、".join(
+        str(block.get("label_zh") or "").strip()
+        for block in scene.get("blocks") or []
+        if str(block.get("label_zh") or "").strip()
+    )
+    description = f"{title_zh}；板面为 GF 0019 中文盲文，不是英文盲文。"
+    if block_names:
+        description += f"图块：{block_names}。"
     parts: list[str] = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {_fmt(PLATE_WIDTH)} {_fmt(PLATE_HEIGHT)}" '
-        f'class="scene-svg" role="img" aria-label="{escape(str(scene.get("title_zh") or scene.get("title") or "触觉示意图"))}" '
+        f'class="scene-svg" role="img" aria-label="{escape(title_zh)}" '
         f'data-plate-width="{_fmt(PLATE_WIDTH)}" data-plate-height="{_fmt(PLATE_HEIGHT)}" '
         f'data-content-box="{_fmt(left)},{_fmt(top)},{_fmt(width)},{_fmt(height)}">',
-        f"<title>{escape(str(scene.get('title') or 'Tactile diagram'))}</title>",
-        f"<desc>{escape(str(scene.get('title_zh') or ''))} - TouchLearn scene preview</desc>",
+        f"<title>{escape(title_zh)}</title>",
+        f"<desc>{escape(description)}</desc>",
         f'<rect width="{_fmt(PLATE_WIDTH)}" height="{_fmt(PLATE_HEIGHT)}" fill="#ffffff"/>',
     ]
 

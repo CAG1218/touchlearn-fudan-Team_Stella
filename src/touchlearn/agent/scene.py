@@ -1,9 +1,9 @@
 """Generic tactile-scene compiler.
 
 The robot and function paths are deliberately narrow.  This module handles the
-long tail: a circuit, a geometry proof, a flowchart, a route map, a bar chart,
-a cell diagram, or any other two-dimensional schematic that can be reduced to
-lines, outlines, arrows, text and braille.
+long tail: a circuit, a geometry proof, a flowchart, or any other
+two-dimensional schematic that can be reduced to lines, outlines, arrows,
+text and braille.
 
 A scene spec uses normalized coordinates (0-100) inside one content box, so a
 language model never has to guess millimetres.  The compiler maps the spec onto
@@ -142,6 +142,16 @@ def _points(value: Any, minimum: int = 2, maximum: int = 72) -> list[Point]:
         if point is not None:
             result.append(point)
     return result if len(result) >= minimum else []
+
+
+def _has_han(text: str) -> bool:
+    return any("一" <= character <= "鿿" for character in (text or ""))
+
+
+def _has_latin(text: Any) -> bool:
+    if not isinstance(text, str):
+        return False
+    return any("A" <= character <= "Z" or "a" <= character <= "z" for character in text)
 
 
 def _ascii(text: Any, limit: int = 32) -> str:
@@ -323,7 +333,14 @@ def normalize_scene(raw: Any, *, fallback_title: str = "") -> tuple[dict[str, An
         raise SceneError("场景必须是 JSON 对象。")
     warnings: list[str] = []
     title = _ascii(raw.get("title"), 32) or _ascii(fallback_title, 32) or "TACTILE DIAGRAM"
-    title_zh = _chinese(raw.get("title_zh"), 40) or _chinese(fallback_title, 40) or title
+    title_zh_source = _chinese(raw.get("title_zh"), 40)
+    title_zh = _plate_text(title_zh_source, 40)
+    if not _has_han(title_zh):
+        title_zh = _plate_text(fallback_title, 40)
+    if not _has_han(title_zh):
+        if title_zh_source:
+            warnings.append("中文标题里没有汉字，板面无法凸起标题；请补一个中文标题。")
+        title_zh = "触觉示意图"
     subtitle = _plate_text(raw.get("subtitle"), 32)
     if not any("\u4e00" <= character <= "\u9fff" or character.isdigit() for character in subtitle):
         # A Latin-only subtitle leaves at most stray punctuation such as "/".
@@ -350,14 +367,19 @@ def normalize_scene(raw: Any, *, fallback_title: str = "") -> tuple[dict[str, An
             warnings.append(f"图块 {block_id} 没有可绘制的图元，已跳过。")
             continue
         label = _ascii(item.get("label"), 18)
-        label_zh = _chinese(item.get("label_zh"), 24)
+        label_zh_source = _chinese(item.get("label_zh"), 24)
+        label_zh = _plate_text(label_zh_source, 24)
+        if not (_has_han(label_zh) or any(character.isdigit() for character in label_zh)):
+            label_zh = ""
+        if label_zh_source and not label_zh:
+            warnings.append(f"图块 {block_id} 的中文标签没有可凸起的汉字或数字，板面不会标注名称。")
         note = _chinese(item.get("note"), 180)
         marker = _point(item.get("marker")) if item.get("marker") is not None else None
         blocks.append(
             {
                 "id": block_id,
                 "label": label,
-                "label_zh": label_zh or label or block_id.upper(),
+                "label_zh": label_zh,
                 "note": note,
                 "primitives": primitives,
                 "marker": list(marker) if marker else None,
@@ -446,21 +468,6 @@ def _roadmap_pitch_mm(sheet: str, rows: float) -> float:
     width, height = paper_size(sheet)
     box_height = height - 38.0 - 6.0 - 28.5
     return 92.0 * box_height / 100.0 / rows
-
-
-def _roadmap_clean(value: Any, limit: int) -> str:
-    """Keep the characters Chinese braille can actually encode."""
-    if not isinstance(value, str):
-        return ""
-    kept: list[str] = []
-    for character in " ".join(value.split()):
-        if "\u4e00" <= character <= "\u9fff":
-            kept.append(character)
-        elif character.isascii() and (character.isalnum() or character in " +-./:=?"):
-            kept.append(character)
-        elif character in "，、。：；（）·":
-            kept.append(character)
-    return " ".join("".join(kept).split())[:limit]
 
 
 def _plate_text(value: Any, limit: int) -> str:
@@ -576,6 +583,7 @@ def normalize_roadmap(raw: Any, *, fallback_title: str = "") -> tuple[dict[str, 
     title_zh = _chinese(raw.get("title_zh"), 40) or _chinese(fallback_title, 40) or title
     subtitle = _plate_text(raw.get("subtitle"), 32) or "从上到下"
 
+    latin_dropped = False
     stages_raw = raw.get("stages")
     if not isinstance(stages_raw, list) or not stages_raw:
         raise SceneError("路线图缺少 stages 阶段列表。")
@@ -603,10 +611,14 @@ def normalize_roadmap(raw: Any, *, fallback_title: str = "") -> tuple[dict[str, 
             continue
         if not isinstance(items_raw, list):
             items_raw = [items_raw]
-        heading = _roadmap_safe(_roadmap_clean(heading_raw, 16), warnings)
+        heading = _roadmap_safe(_plate_text(heading_raw, 16), warnings)
+        if _has_latin(heading_raw):
+            latin_dropped = True
         items: list[str] = []
         for item in items_raw[:ROADMAP_ITEM_LIMIT]:
-            cleaned = _roadmap_safe(_roadmap_clean(item, 20), warnings)
+            cleaned = _roadmap_safe(_plate_text(item, 20), warnings)
+            if _has_latin(item):
+                latin_dropped = True
             if cleaned:
                 items.append(cleaned)
         if not heading and not items:
@@ -614,6 +626,8 @@ def normalize_roadmap(raw: Any, *, fallback_title: str = "") -> tuple[dict[str, 
         cleaned_stages.append({"heading": heading, "items": items})
     if not cleaned_stages:
         raise SceneError("路线图没有可读的阶段文字。")
+    if latin_dropped:
+        warnings.append("路线图里的拉丁字母已省略；触觉板只凸起中文、数字和符号。")
 
     def wrap(sheet_name: str, notes: list[str]) -> list[dict[str, Any]]:
         geom = _roadmap_geometry(sheet_name)
@@ -794,7 +808,7 @@ def scene_paper(scene: dict[str, Any]) -> str:
     """
     blocks = scene.get("blocks") or []
     labels = [str(scene.get("title_zh") or "")] + [
-        f"{index} {block.get('label_zh') or block.get('label') or ''}".strip()
+        f"{index} {block.get('label_zh') or ''}".strip()
         for index, block in enumerate(blocks, start=1)
     ]
     widths: list[float] = []
@@ -1062,7 +1076,11 @@ def build_scene_layout(diagram: Diagram) -> LayoutResult:
 
     # The plate carries Chinese braille only.  scene["title"] is the English
     # title for the web UI and the audio, not something to raise as letters.
-    title_zh = _plate_text(scene.get("title_zh") or scene.get("title") or "触觉示意图", 10)
+    title_zh = (
+        _plate_text(scene.get("title_zh") or "", 10)
+        or _plate_text(scene.get("title") or "", 10)
+        or "触觉示意图"
+    )
     title_zh = _roadmap_safe(title_zh, warnings)
     title_feature = builder.feature("title", "title", label=title_zh)
     title_lines = _braille_lines(title_zh, width - 2 * margin, 10, warnings, max_lines=1)
@@ -1152,7 +1170,7 @@ def build_scene_layout(diagram: Diagram) -> LayoutResult:
         # braille.  Duplicating the digit in braille would add dots the reader
         # cannot compare with the printed coordinate system.
         label_text = str(index)
-        braille_label = _plate_text(block.get("label_zh") or block.get("label") or "", 24)
+        braille_label = _plate_text(block.get("label_zh") or "", 24)
         braille_label = _roadmap_safe(braille_label, warnings)
         anchor = block.get("marker")
         if anchor is None:
@@ -1251,7 +1269,7 @@ def build_scene_figure(
             anchor = (bbox[0], bbox[1])
         else:
             anchor = to_mm(tuple(anchor))
-        braille_label = _plate_text(block.get("label_zh") or block.get("label") or "", 24)
+        braille_label = _plate_text(block.get("label_zh") or "", 24)
         _place_label(
             builder,
             f"{id_prefix}_label_{block['id']}",
@@ -1276,12 +1294,12 @@ def build_scene_figure(
 
 
 def scene_narration(scene: dict[str, Any]) -> dict[str, Any]:
-    title = scene.get("title_zh") or scene.get("title") or "触觉示意图"
+    title = scene.get("title_zh") or "触觉示意图"
     intro = f"这是一张{title}的触觉示意图。图幅左上角有缺口，缺口方向是上方。"
     steps = ["先摸左上角的缺口，确认图的方向。"]
     for index, block in enumerate(scene.get("blocks") or [], start=1):
-        label = block.get("label_zh") or block.get("label") or block.get("id")
-        step = f"编号 {index} 是{label}。"
+        label = block.get("label_zh")
+        step = f"编号 {index} 是{label}。" if label else f"编号 {index} 是一个未命名图块。"
         if block.get("note"):
             step += str(block["note"]).rstrip("。") + "。"
         steps.append(step)
@@ -1825,211 +1843,6 @@ def _coordinate_scene() -> dict[str, Any]:
     )
 
 
-def _route_scene() -> dict[str, Any]:
-    return _template_scene(
-        "ROUTE MAP",
-        "路线示意图",
-        "方向示意",
-        [
-            {
-                "id": "home",
-                "label": "HOME",
-                "label_zh": "家",
-                "note": "路线从家出发。",
-                "marker": [8, 78],
-                "show_label": False,
-                "primitives": [
-                    {"type": "rect", "x": 5, "y": 82, "w": 14, "h": 12, "width": 2.3},
-                    {"type": "braille", "x": 7, "y": 86, "text": "家"},
-                ],
-            },
-            {
-                "id": "route",
-                "label": "ROUTE",
-                "label_zh": "路线",
-                "note": "粗线是行走路线，转弯处要放慢速度。",
-                "marker": [40, 62],
-                "show_label": False,
-                "primitives": [
-                    {"type": "polyline", "points": [[12, 88], [28, 70], [28, 50], [48, 50], [48, 28], [72, 28], [72, 55], [88, 55]], "width": 3.0},
-                ],
-            },
-            {
-                "id": "crossing",
-                "label": "CROSSING",
-                "label_zh": "路口",
-                "note": "横向短线是路口，通过前先停下确认。",
-                "marker": [54, 38],
-                "show_label": False,
-                "primitives": [
-                    {"type": "line", "points": [[44, 44], [52, 44]], "width": 1.8},
-                    {"type": "line", "points": [[44, 50], [52, 50]], "width": 1.8},
-                    {"type": "line", "points": [[44, 56], [52, 56]], "width": 1.8},
-                ],
-            },
-            {
-                "id": "school",
-                "label": "SCHOOL",
-                "label_zh": "学校",
-                "note": "路线先到学校。",
-                "marker": [60, 12],
-                "show_label": False,
-                "primitives": [
-                    {"type": "rect", "x": 65, "y": 16, "w": 20, "h": 12, "width": 2.3},
-                    {"type": "braille", "x": 68, "y": 20, "text": "学校"},
-                ],
-            },
-            {
-                "id": "park",
-                "label": "PARK",
-                "label_zh": "公园",
-                "note": "最后到公园。",
-                "marker": [94, 64],
-                "show_label": False,
-                "primitives": [
-                    {"type": "circle", "cx": 82, "cy": 55, "r": 8, "width": 2.3},
-                    {"type": "braille", "x": 78, "y": 53, "text": "公园"},
-                ],
-            },
-        ],
-        ["home", "route", "crossing", "school", "park"],
-        ["路线图只表达先后和转弯方向，不代表真实距离与比例。"],
-        ["方向示意 不按比例", "扫码听讲解"],
-    )
-
-
-def _bar_chart_scene() -> dict[str, Any]:
-    return _template_scene(
-        "BAR CHART",
-        "柱状图",
-        "数据 四个数值",
-        [
-            {
-                "id": "axes",
-                "label": "AXES",
-                "label_zh": "坐标轴",
-                "note": "竖轴表示数值，横轴表示类别。",
-                "marker": [4, 10],
-                "show_label": False,
-                "primitives": [
-                    {"type": "arrow", "points": [[10, 85], [92, 85]], "width": 2.2},
-                    {"type": "arrow", "points": [[10, 85], [10, 12]], "width": 2.2},
-                ],
-            },
-            {
-                "id": "bars",
-                "label": "BARS",
-                "label_zh": "四根柱子",
-                "note": "四根柱子的高度分别表示 40、65、30、55。",
-                "marker": [80, 40],
-                "show_label": False,
-                "primitives": [
-                    {"type": "polygon", "points": [[20, 85], [30, 85], [30, 45], [20, 45]], "width": 1.8},
-                    {"type": "polygon", "points": [[35, 85], [45, 85], [45, 20], [35, 20]], "width": 1.8},
-                    {"type": "polygon", "points": [[50, 85], [60, 85], [60, 55], [50, 55]], "width": 1.8},
-                    {"type": "polygon", "points": [[65, 85], [75, 85], [75, 30], [65, 30]], "width": 1.8},
-                ],
-            },
-            {
-                "id": "labels",
-                "label": "LABELS",
-                "label_zh": "类别编号",
-                "note": "横轴下从左到右是类别 1 到 4。",
-                "marker": [8, 92],
-                "show_label": False,
-                "primitives": [
-                    {"type": "braille", "x": 23, "y": 88, "text": "1"},
-                    {"type": "braille", "x": 38, "y": 88, "text": "2"},
-                    {"type": "braille", "x": 53, "y": 88, "text": "3"},
-                    {"type": "braille", "x": 68, "y": 88, "text": "4"},
-                ],
-            },
-        ],
-        ["axes", "bars", "labels"],
-        ["柱子的高度是相对比例；具体数值以音频和说明中的 40、65、30、55 为准。"],
-        ["数据 相对高度", "示意图 不按比例"],
-    )
-
-
-def _cell_scene() -> dict[str, Any]:
-    membrane = _ellipse_points(50.0, 50.0, 38.0, 30.0, 44)
-    mitochondria = _ellipse_points(30.0, 66.0, 10.0, 5.0, 24)
-    return _template_scene(
-        "PLANT CELL",
-        "植物细胞结构",
-        "生物 植物细胞",
-        [
-            {
-                "id": "membrane",
-                "label": "CELL",
-                "label_zh": "细胞膜",
-                "note": "最外面的大椭圆是细胞膜。",
-                "marker": [50, 10],
-                "show_label": False,
-                "primitives": [
-                    {"type": "polygon", "points": membrane, "width": 2.6},
-                ],
-            },
-            {
-                "id": "nucleus",
-                "label": "NUCLEUS",
-                "label_zh": "细胞核",
-                "note": "右侧的大圆是细胞核，里面小圆是核仁。",
-                "marker": [78, 30],
-                "show_label": False,
-                "primitives": [
-                    {"type": "circle", "cx": 62, "cy": 38, "r": 10, "width": 2.2},
-                    {"type": "point", "cx": 62, "cy": 38, "r": 3.2},
-                ],
-            },
-            {
-                "id": "mitochondria",
-                "label": "MITO",
-                "label_zh": "线粒体",
-                "note": "左下方的椭圆是线粒体，内部折线表示膜褶。",
-                "marker": [16, 74],
-                "show_label": False,
-                "primitives": [
-                    {"type": "polygon", "points": mitochondria, "width": 2.2},
-                    {"type": "polyline", "points": [[24, 66], [27, 63], [30, 69], [33, 63], [36, 66]], "width": 1.4},
-                ],
-            },
-            {
-                "id": "vacuole",
-                "label": "VACUOLE",
-                "label_zh": "液泡",
-                "note": "左上方的圆是液泡。",
-                "marker": [46, 22],
-                "show_label": False,
-                "primitives": [
-                    {"type": "circle", "cx": 34, "cy": 34, "r": 7, "width": 2.2},
-                ],
-            },
-        ],
-        ["membrane", "nucleus", "mitochondria", "vacuole"],
-        ["这是示意图，细胞器的数量和比例不是真实细胞的比例。"],
-        ["生物 植物细胞", "示意图 不按比例"],
-    )
-
-
-def _roadmap_scene() -> dict[str, Any]:
-    scene, _ = normalize_roadmap(
-        {
-            "title": "TECH ROADMAP",
-            "title_zh": "技术路线图",
-            "subtitle": "从上到下",
-            "stages": [
-                {"heading": "需求分析", "items": ["明确目标", "调研现状"]},
-                {"heading": "方案设计", "items": ["总体架构", "关键指标"]},
-                {"heading": "原型验证", "items": ["制作样机", "测试改进"]},
-                {"heading": "迭代优化", "items": ["收集反馈", "版本迭代"]},
-            ],
-        },
-        fallback_title="技术路线图",
-    )
-    return scene
-
-
 TEMPLATES: dict[str, dict[str, Any]] = {
     "triangle": {
         "label": "三角形与高",
@@ -2062,30 +1875,6 @@ TEMPLATES: dict[str, dict[str, Any]] = {
         "description": "横轴、纵轴、原点和四个象限。",
         "keywords": ["坐标系", "象限", "坐标轴", "平面直角", "coordinate", "quadrant"],
         "scene": _coordinate_scene,
-    },
-    "route": {
-        "label": "路线示意图",
-        "description": "从家出发，经路口到学校和公园。",
-        "keywords": ["地图", "路线", "导航", "校园", "路口", "盲道", "map", "route", "orientation"],
-        "scene": _route_scene,
-    },
-    "bar_chart": {
-        "label": "柱状图",
-        "description": "四根不同高度的柱子。",
-        "keywords": ["柱状图", "条形图", "统计图", "数据图", "bar chart", "histogram"],
-        "scene": _bar_chart_scene,
-    },
-    "cell": {
-        "label": "植物细胞",
-        "description": "细胞膜、细胞核、线粒体和液泡。",
-        "keywords": ["细胞", "细胞核", "线粒体", "液泡", "生物", "cell", "nucleus", "mitochondria"],
-        "scene": _cell_scene,
-    },
-    "roadmap": {
-        "label": "技术路线图",
-        "description": "四个阶段，每阶段两个要点，中文盲文竖排。",
-        "keywords": ["技术路线", "路线图", "里程碑", "研发计划", "时间轴", "阶段", "roadmap", "milestone"],
-        "scene": _roadmap_scene,
     },
 }
 

@@ -857,7 +857,7 @@
           <div class="popover-title"><strong>模型</strong><small>当前实例没有配置可用模型</small></div>
           <button class="popover-close" type="button" data-close-model aria-label="关闭">${icon("close")}</button>
         </div>
-        <p class="popover-empty">智能体会使用规则解析与 8 个离线模板，仍然可以生成可打印的触觉板。配置服务端环境变量后，这里会出现可选模型。</p>
+        <p class="popover-empty">智能体会使用规则解析与 5 个离线模板，仍然可以生成可打印的触觉板。配置服务端环境变量后，这里会出现可选模型。</p>
         <div class="popover-actions"><button class="btn sm" type="button" data-model-settings>打开设置</button></div>
       `;
       return;
@@ -1679,8 +1679,22 @@
     `).join("");
     const circuit = fields.circuit && typeof fields.circuit === "object" ? fields.circuit : null;
     const previewSvg = typeof fields.scene_svg === "string" ? fields.scene_svg : "";
+    const plateNames = (Array.isArray(scene.blocks) ? scene.blocks : [])
+      .map((block) => String(block.label_zh || "").trim())
+      .filter(Boolean);
+    const plateFooters = (Array.isArray(scene.footer_lines) ? scene.footer_lines : [])
+      .map((line) => String(line || "").trim())
+      .filter(Boolean);
+    const plateCaption = `
+      <div class="braille-caption">
+        <strong>板面盲文 · GF 0019 国家通用盲文</strong>
+        <span>标题「${escapeHtml(scene.title_zh || "未设置")}」${scene.subtitle ? ` · 副标题「${escapeHtml(scene.subtitle)}」` : ""}${plateNames.length ? ` · 图块 ${plateNames.map((name) => `「${escapeHtml(name)}」`).join("、")}` : ""}${plateFooters.length ? ` · 页脚 ${plateFooters.slice(0, 2).map((line) => `「${escapeHtml(line)}」`).join("、")}` : ""}</span>
+        <small>预览中的点阵是中文盲文，不是英文盲文。请按上面的中文标题和图块名理解，不要用拉丁字母表逐格硬读。</small>
+      </div>
+    `;
     const previewBlock = `
       <div class="scene-preview-frame">
+        ${plateCaption}
         ${previewSvg || '<div class="scene-loading">正在准备图形预览…</div>'}
         <div class="scene-preview-open">
           <span>${circuit ? "元件位置、开关状态和导线已预置，可直接拖动或让智能体修改。" : "这是结构预览；电路示意图可以进入图形编辑器逐件调整。"}</span>
@@ -5237,7 +5251,7 @@
         ${settingRow("当前选择", selectionText)}
         ${settingRow("文本理解", providerText(llm))}
         ${settingRow("图像理解", providerText(vision))}
-        <p class="setting-note">${escapeHtml((llm && llm.message) || "未配置大模型时，智能体会使用规则解析和 8 个离线模板，仍然可以生成可打印的触觉板。")}</p>
+        <p class="setting-note">${escapeHtml((llm && llm.message) || "未配置大模型时，智能体会使用规则解析和 5 个离线模板，仍然可以生成可打印的触觉板。")}</p>
         <p class="setting-note">环境变量只提供初始默认模型和初始思考强度；日常使用时，点底部模型按钮即可切换，选择会保存在本机浏览器，只影响之后的请求。</p>
         <div class="action-row">
           ${models && models.configured ? `<button class="btn sm" type="button" id="settingsModelPick">${icon("spark")}选择模型与思考强度</button>` : ""}

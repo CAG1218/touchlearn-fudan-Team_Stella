@@ -135,8 +135,16 @@ class AgentServerTests(unittest.TestCase):
         payload = self.get_json("/api/scene-templates")
         self.assertTrue(payload["ok"])
         ids = {entry["id"] for entry in payload["templates"]}
-        self.assertIn("circuit", ids)
-        self.assertIn("cell", ids)
+        self.assertEqual(
+            {"triangle", "pythagorean", "circuit", "flowchart", "coordinate"}, ids
+        )
+        # Niche one-off diagrams are gone from the picker; the agent still
+        # compiles them from a user description through the generic scene and
+        # roadmap paths, but they no longer ship as canned templates.
+        self.assertNotIn("route", ids)
+        self.assertNotIn("bar_chart", ids)
+        self.assertNotIn("cell", ids)
+        self.assertNotIn("roadmap", ids)
 
     def test_analyze_auto_scene(self) -> None:
         payload = self.post_json(

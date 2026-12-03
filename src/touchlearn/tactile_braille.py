@@ -41,9 +41,17 @@ def contains_chinese(text: str) -> bool:
 
 
 def uses_chinese_code(text: str) -> bool:
-    """True when the Chinese braille tables must encode this label."""
+    """True when the Chinese braille tables must encode this label.
+
+    Chinese punctuation is part of GF 0019 §8 and has its own two- or
+    three-cell forms, so a label made only of marks such as ``，`` or ``。`` is
+    still a Chinese plate.  Treating it as UEB would print the wrong cells and
+    measure the wrong dot diameter.
+    """
     return any(
-        character in _MATH_ALPHABET or "\u4e00" <= character <= "\u9fff"
+        character in _MATH_ALPHABET
+        or "\u4e00" <= character <= "\u9fff"
+        or character in cnbraille.PUNCTUATION_CELLS
         for character in (text or "")
     )
 

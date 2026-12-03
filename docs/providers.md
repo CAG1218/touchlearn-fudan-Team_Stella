@@ -231,7 +231,7 @@ python scripts/run_agent.py --port 8765
 |---|---|
 | `GET /api/health` | 服务状态，含 `llm` 与 `vision` 配置摘要 |
 | `GET /api/providers` | 两套模型的配置状态、可选模型目录、初始默认、思考强度 |
-| `GET /api/scene-templates` | 8 个离线场景模板 |
+| `GET /api/scene-templates` | 5 个离线场景模板 |
 | `POST /api/analyze` | 生成草稿；`subject` 可为 `auto/function/robot/mesh/scene`，可选 `model` / `effort` |
 | `POST /api/build` | 确认草稿并构建产物 |
 | `GET /api/jobs/<id>` | 构建进度与产物清单 |

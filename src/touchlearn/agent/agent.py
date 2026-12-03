@@ -3848,7 +3848,7 @@ class TouchLearnAgent:
                     "id": element_id,
                     "kind": "scene",
                     "label": str(block.get("label") or element_id.upper()),
-                    "label_zh": str(block.get("label_zh") or block.get("label") or element_id),
+                    "label_zh": str(block.get("label_zh") or ""),
                     "order": index,
                     "semantics": {
                         "original_kind": block.get("kind") or "scene",

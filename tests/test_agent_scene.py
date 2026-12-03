@@ -78,10 +78,77 @@ def diagram_for(scene: dict, paper: str | None = None) -> dict:
     return payload
 
 
+class SceneNormalizationTests(unittest.TestCase):
+    def test_latin_only_title_and_label_fall_back_to_chinese(self) -> None:
+        scene, warnings = normalize_scene(
+            {
+                "title": "ROUTE MAP",
+                "title_zh": "ROUTE MAP",
+                "blocks": [
+                    {
+                        "id": "home",
+                        "label": "HOME",
+                        "label_zh": "HOME",
+                        "primitives": [{"type": "line", "points": [[10, 10], [20, 20]]}],
+                    }
+                ],
+            }
+        )
+        # The English string is web metadata only; the plate heading must be
+        # Chinese so cnbraille never receives a Latin word.
+        self.assertEqual(scene["title_zh"], "触觉示意图")
+        self.assertEqual(scene["blocks"][0]["label_zh"], "")
+        self.assertEqual(scene["blocks"][0]["label"], "HOME")
+        self.assertTrue(any("中文标题" in item for item in warnings), warnings)
+        self.assertTrue(any("中文标签" in item for item in warnings), warnings)
+
+    def test_chinese_title_and_label_are_preserved(self) -> None:
+        scene, warnings = normalize_scene(
+            {
+                "title": "ROUTE MAP",
+                "title_zh": "路线示意图",
+                "subtitle": "方向示意",
+                "blocks": [
+                    {
+                        "id": "home",
+                        "label": "HOME",
+                        "label_zh": "家",
+                        "primitives": [{"type": "line", "points": [[10, 10], [20, 20]]}],
+                    }
+                ],
+            }
+        )
+        self.assertEqual(scene["title_zh"], "路线示意图")
+        self.assertEqual(scene["subtitle"], "方向示意")
+        self.assertEqual(scene["blocks"][0]["label_zh"], "家")
+        self.assertFalse(any("中文标签" in item for item in warnings), warnings)
+
+    def test_narration_does_not_read_latin_labels_aloud(self) -> None:
+        scene, _ = normalize_scene(
+            {
+                "title_zh": "路线示意图",
+                "blocks": [
+                    {
+                        "id": "home",
+                        "label": "HOME",
+                        "label_zh": "",
+                        "primitives": [{"type": "line", "points": [[10, 10], [20, 20]]}],
+                    }
+                ],
+            }
+        )
+        narration = scene_narration(scene)
+        self.assertIn("未命名图块", narration["steps"][1])
+        self.assertNotIn("HOME", " ".join(narration["steps"]))
+
+
 class SceneTemplateTests(unittest.TestCase):
     def test_every_template_compiles_without_fail(self) -> None:
         templates = scene_templates()
-        self.assertGreaterEqual(len(templates), 8)
+        self.assertEqual(
+            {"triangle", "pythagorean", "circuit", "flowchart", "coordinate"},
+            {entry["id"] for entry in templates},
+        )
         for entry in templates:
             with self.subTest(template=entry["id"]):
                 diagram = diagram_from_dict(diagram_for(entry["scene"]))
@@ -291,6 +358,29 @@ class SceneTemplateTests(unittest.TestCase):
         self.assertNotEqual(chosen, "A5")
         self.assertGreaterEqual(min_braille_pitch_mm(forced), 10.0 - 1e-6)
         self.assertTrue(any("10 mm" in item for item in warnings), warnings)
+
+    def test_roadmap_drops_latin_so_the_plate_is_chinese_only(self) -> None:
+        scene, warnings = normalize_roadmap(
+            {
+                "title": "TECH ROADMAP",
+                "title_zh": "技术路线图",
+                "stages": [
+                    {"heading": "STAGE 1 需求分析", "items": ["pH 值测试", "第 2 轮迭代"]},
+                ],
+            },
+            fallback_title="技术路线图",
+        )
+        braille = [
+            primitive["text"]
+            for block in scene["blocks"]
+            for primitive in block["primitives"]
+            if primitive["type"] == "braille"
+        ]
+        joined = "".join(braille)
+        self.assertNotRegex(joined, "[A-Za-z]")
+        self.assertIn("需求分析", joined)
+        self.assertIn("值测试", joined)
+        self.assertTrue(any("拉丁字母" in item for item in warnings), warnings)
 
     def test_roadmap_rejects_empty_stages(self) -> None:
         with self.assertRaises(SceneError):

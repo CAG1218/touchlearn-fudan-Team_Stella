@@ -2935,6 +2935,33 @@ body.viewer-lock { overflow: hidden; }
   display: block;
 }
 
+.braille-caption {
+  display: grid;
+  gap: 2px;
+  padding: 9px 11px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.braille-caption strong {
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  color: var(--ink);
+}
+
+.braille-caption span {
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.braille-caption small {
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
 .scene-preview-open {
   display: flex;
   align-items: center;

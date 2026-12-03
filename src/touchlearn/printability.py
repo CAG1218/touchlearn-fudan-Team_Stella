@@ -10,7 +10,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
-from . import braille, font
+from . import font, tactile_braille
 from .geometry import Mesh, feature_polygons
 from .layout import Feature, LayoutResult, Point, Primitive, primitive_bbox
 from .model import Diagram
@@ -154,7 +154,10 @@ def _primitive_min_width(primitive: Primitive) -> float:
     if primitive.kind == "text":
         return font.stroke_width(primitive.height)
     if primitive.kind == "braille":
-        return braille.DOT_DIAMETER_MM
+        # Chinese cells are 1.6 mm; UEB cells are 1.5 mm.  Measuring every
+        # braille primitive with the UEB constant under-reports the ink of a
+        # Chinese plate and can let a real collision through.
+        return tactile_braille.dot_diameter(primitive.text)
     return 0.0
 
 

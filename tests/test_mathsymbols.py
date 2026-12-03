@@ -83,6 +83,16 @@ class MathSymbolTests(unittest.TestCase):
                 cnbraille.encode_text(text)
             self.assertFalse(tactile_braille.safe_text(text), text)
 
+    def test_punctuation_only_labels_still_use_chinese_cells(self) -> None:
+        # §8 Chinese punctuation has its own cells.  A label made only of marks
+        # or digits must not fall back to the UEB table.
+        for text in ["，", "。", "、", "1", "3-4-5"]:
+            with self.subTest(text=text):
+                self.assertTrue(tactile_braille.uses_chinese_code(text))
+                self.assertAlmostEqual(
+                    tactile_braille.dot_diameter(text), cnbraille.DOT_DIAMETER_MM
+                )
+
     def test_dot_diameter_follows_the_maths_code(self) -> None:
         # A pure-ASCII equation still belongs to the Chinese plate, so it must
         # use the Chinese 1.6 mm dots and 6.8 mm cell pitch, not UEB.

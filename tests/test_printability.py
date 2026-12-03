@@ -5,9 +5,9 @@ from dataclasses import replace
 
 from tests import EXAMPLES
 from touchlearn.geometry import build_mesh
-from touchlearn.layout import build_layout
+from touchlearn.layout import Primitive, build_layout
 from touchlearn.model import load_diagram
-from touchlearn.printability import check_layout, polygon_distance
+from touchlearn.printability import _primitive_min_width, check_layout, polygon_distance
 
 
 class PrintabilityTests(unittest.TestCase):
@@ -24,6 +24,12 @@ class PrintabilityTests(unittest.TestCase):
             self.assertTrue(report.metrics["mesh"]["watertight"])
             self.assertGreater(report.metrics["mesh"]["volume_mm3"], 0)
             self.assertGreaterEqual(report.metrics["min_line_width_mm"], 1.0)
+
+    def test_chinese_braille_geometry_uses_the_chinese_dot_diameter(self) -> None:
+        # A Chinese cell is 1.6 mm; the old fixed UEB constant (1.5 mm)
+        # under-measured every Chinese plate in the collision pass.
+        self.assertAlmostEqual(_primitive_min_width(Primitive("braille", text="地球")), 1.6)
+        self.assertAlmostEqual(_primitive_min_width(Primitive("braille", text="1号")), 1.6)
 
     def test_minimum_label_spacing_is_reported(self) -> None:
         _, _, report = self._report("quadratic")

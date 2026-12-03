@@ -442,7 +442,7 @@ def _primitive_width(primitive: Primitive) -> float:
     if primitive.kind == "circle":
         return primitive.radius * 2.0
     if primitive.kind == "braille":
-        return braille.DOT_DIAMETER_MM
+        return tactile_braille.dot_diameter(primitive.text)
     if primitive.kind == "text":
         return max(1.0, primitive.height / 5.0)
     return float("inf")
@@ -521,10 +521,13 @@ def check_plate(
     min_point = min((value for _, value in point_diameters), default=float("inf"))
 
     # Chinese plates route their labels through cnbraille, whose dots are a
-    # little larger than the UEB cells.  Report the geometry that is actually
-    # printed instead of the ASCII constant.
+    # little larger than the UEB cells.  The dispatch key is the same one the
+    # renderer uses: Han characters, Arabic digits, Latin letters and Chinese
+    # punctuation all belong to the Chinese tables.  Checking only Han
+    # characters missed a plate whose numbers were braille but whose labels
+    # were empty, and reported UEB constants for a Chinese print.
     has_cn_braille = any(
-        primitive.kind == "braille" and tactile_braille.contains_chinese(primitive.text)
+        primitive.kind == "braille" and tactile_braille.uses_chinese_code(primitive.text)
         for feature in layout.features
         for primitive in feature.primitives
     )

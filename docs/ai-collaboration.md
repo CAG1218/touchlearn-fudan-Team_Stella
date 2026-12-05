@@ -52,3 +52,16 @@
 | 5 | 补测试与文档 | `tests/test_document.py`、`tests/test_agent_documents.py`、`tests/test_agent_pipeline.py`、`README.md`、`docs/architecture.md`、`docs/document_spec.md` | `69 passed, 7 subtests`（文档相关）；`147 passed, 15 subtests`（路由/服务相关） |
 
 说明：本会话未新增环境变量，未改版本号、未提交、未部署；现象、根因与修改记录见 `docs/fix-reports/2026-12-05-universal-document-extraction.md`。
+
+## 六、天禧 AI 会话记录（2026-12-05，v0.6.1）
+
+| # | 任务 | 涉及文件 | 验证方式 |
+|---|---|---|---|
+| 1 | 黄色确认框每项改为单选方案，支持 confirm / patch / reanalyze | `src/touchlearn/agent/static/app.js`、`static/styles.css` | `node --check` 通过；选项写入 fields/output_mode，reanalyze 自动构建并带循环保护 |
+| 2 | 触觉教材模式下单图默认整页转写 | `src/touchlearn/agent/agent.py` | 新增单图无提示回归：mock 视觉转写后 `subject` 变为 `document`，正文与图形块同时保留 |
+| 3 | 页面覆盖增加正文判据，保留显式图形请求 | `src/touchlearn/agent/agent.py` | 新增 `_page_has_body`；显式场景/电路请求仍走场景路径 |
+| 4 | 确认项降噪 | `src/touchlearn/agent/agent.py` | 点径、行距、换纸、拆分文件移入 notes |
+| 5 | 「只打印图形」改为真正去掉文字，新增只保留图形判据 | `src/touchlearn/agent/static/app.js`、`src/touchlearn/agent/agent.py` | 新增回归：分类器判 document 时，只保留图形指令仍走 scene 且不调用 `interpret_page` |
+| 6 | 补测试与修复报告 | `tests/test_agent_pipeline.py`、`docs/fix-reports/2026-12-05-confirm-choices-and-default-page.md` | `26 passed, 5 subtests`；相关模块 `50 passed`；`node --check` 通过 |
+
+说明：本会话未新增环境变量，未改版本号、未提交、未部署；前端交互未做真实浏览器点击回归，脚本语法与后端路由/文档/API 测试已通过。

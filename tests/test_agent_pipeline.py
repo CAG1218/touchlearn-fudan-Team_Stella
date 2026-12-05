@@ -473,6 +473,98 @@ class AgentPipelineTests(unittest.TestCase):
         self.assertEqual(len(figure_blocks), 1)
         self.assertIn("scene", figure_blocks[0])
 
+    def test_standalone_problem_image_defaults_to_page_transcription(self) -> None:
+        """A text-free prompt must still transcribe the uploaded question page.
+
+        The composer box is empty and the image has no instruction attached, so
+        the old path let the classifier call it a scene and printed only the
+        figure.  In tactile-textbook mode the image itself is the page: the
+        vision reader transcribes its body, keeps the figure, and the document
+        engine typesets both.
+        """
+        page = VisionResult(
+            True,
+            True,
+            data={
+                "title": "负折射率材料双棱镜光路",
+                "body": "1、如图，单色光射入负折射率材料制成的双棱镜。\\n[[图]]\\nA、向左偏折\\nB、向右偏折",
+                "has_figure": True,
+                "figure_kind": "scene",
+                "figure": {
+                    "title": "prism",
+                    "title_zh": "双棱镜",
+                    "blocks": [
+                        {
+                            "id": "b1",
+                            "primitives": [{"type": "line", "points": [[10, 80], [90, 80]]}],
+                        }
+                    ],
+                },
+                "caption": "图1 双棱镜光路",
+                "notes": [],
+                "questions": [],
+                "confidence": 0.9,
+            },
+            confidence=0.9,
+            provider="test",
+        )
+        decision = RouteDecision("scene", 0.8, "image only")
+        with (
+            patch("touchlearn.agent.agent.classify_request", return_value=decision),
+            patch("touchlearn.agent.agent.interpret_page", return_value=page) as reader,
+        ):
+            draft = self.agent.analyze(
+                {
+                    "subject": "auto",
+                    "text": "",
+                    "generation_modes": ["tactile"],
+                    "files": [
+                        {"name": "物理题目示例.png", "data": base64.b64encode(b"not-a-real-png").decode("ascii")}
+                    ],
+                }
+            )
+        reader.assert_called_once()
+        self.assertEqual(draft["subject"], "document")
+        fields = draft["fields"]
+        self.assertIn("单色光射入", fields["document_text"])
+        self.assertIn("向左偏折", fields["document_text"])
+        figure_blocks = [
+            block for block in fields["document"]["blocks"] if block["type"] == "figure"
+        ]
+        self.assertEqual(len(figure_blocks), 1)
+        self.assertEqual(fields["routing"]["subject"], "document")
+
+    def test_only_figure_instruction_skips_page_transcription(self) -> None:
+        """The "只打印图形" choice must not transcribe the page text.
+
+        That wording contains document words ("打印", "文字"), so classification
+        still says document.  The explicit figure-only intent has to win,
+        otherwise the option silently builds the full page again.
+        """
+        decision = RouteDecision("document", 0.8, "wording contains 打印/文字")
+        with (
+            patch("touchlearn.agent.agent.classify_request", return_value=decision),
+            patch("touchlearn.agent.agent.interpret_page") as reader,
+            patch(
+                "touchlearn.agent.agent.generate_scene",
+                return_value=SceneGeneration(ok=False, message="offline test"),
+            ),
+        ):
+            draft = self.agent.analyze(
+                {
+                    "subject": "auto",
+                    "text": "只保留图形和图中标注，不要排版题干文字。",
+                    "generation_modes": ["tactile"],
+                    "files": [
+                        {"name": "物理题目示例.png", "data": base64.b64encode(b"not-a-real-png").decode("ascii")}
+                    ],
+                }
+            )
+        reader.assert_not_called()
+        self.assertEqual(draft["subject"], "scene")
+        self.assertEqual(draft["fields"]["routing"]["subject"], "scene")
+        self.assertNotIn("document", draft["fields"])
+
     def test_malformed_page_figure_does_not_drop_the_text(self) -> None:
         page = VisionResult(
             True,

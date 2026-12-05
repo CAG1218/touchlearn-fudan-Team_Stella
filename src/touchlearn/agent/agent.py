@@ -621,6 +621,18 @@ _SCENE_REQUEST_WORDS = (
     "绘制",
     "结构图",
     "流程图",
+    "场景",
+    "只打印图",
+    "只保留图",
+)
+_ONLY_FIGURE_WORDS = (
+    "只打印图",
+    "只保留图",
+    "只要图",
+    "不要文字",
+    "不要题干",
+    "去掉文字",
+    "不含文字",
 )
 _DOCUMENT_REQUEST_WORDS = (
     "打印",
@@ -628,6 +640,11 @@ _DOCUMENT_REQUEST_WORDS = (
     "试卷",
     "试题",
     "题目",
+    "题干",
+    "这道题",
+    "原题",
+    "习题",
+    "物理题",
     "选择题",
     "填空题",
     "解答题",
@@ -659,6 +676,11 @@ def _looks_document_request(text: str) -> bool:
     return any(word in (text or "") for word in _DOCUMENT_REQUEST_WORDS)
 
 
+def _looks_only_figure(text: str) -> bool:
+    """An explicit "figure only, no text" request beats the page default."""
+    return any(word in (text or "") for word in _ONLY_FIGURE_WORDS)
+
+
 def _document_is_pagelike(text: str) -> bool:
     """True when extracted text is a worksheet, not one bare exercise.
 
@@ -675,6 +697,27 @@ def _document_is_pagelike(text: str) -> bool:
     if re.search(r"(?m)^\s*(?:[A-D][.．、]|\d{1,3}[.．、])", value):
         return True
     return value.count("。") >= 2
+
+
+def _page_has_body(text: str) -> bool:
+    """True when a photographed page carries prose worth typesetting.
+
+    ``_document_is_pagelike`` is intentionally strict because it also decides
+    whether a single-sentence function request should stay a function.  A
+    photographed worksheet is different: a title plus one full question is
+    already the body, while a bare diagram only has short labels.  Counting
+    Chinese characters separates the two without mistaking "y=x^2" or
+    "电池 开关 灯泡" for a page.
+    """
+    value = (text or "").strip()
+    if not value:
+        return False
+    if _document_is_pagelike(value):
+        return True
+    chinese = len(re.findall(r"[\u4e00-\u9fff]", value))
+    if chinese >= 12:
+        return True
+    return chinese >= 8 and bool(re.search(r"[。？！?]", value))
 
 
 def _short_title(value: str) -> str:
@@ -1006,7 +1049,7 @@ def _apply_follow_up_edits(text: str, subject: str, payload: dict[str, Any]) -> 
 # Confirmations must be blockers only.  Anything already decided is noise and
 # hides the one question that actually matters.
 _QA_STANDARD_RE = re.compile(r"(GF\s*0019|GB/T\s*18028)")
-_QA_INFORMATIONAL_RE = re.compile(r"(自动视窗|自动计算|会重新计算|建议交付前|请核对后再生成)")
+_QA_INFORMATIONAL_RE = re.compile(r"(自动视窗|自动计算|会重新计算|建议交付前|请核对后再生成|盲文点径和行距|换\s*A[3-5]|拆分文件)")
 _QA_SIZE_RE = re.compile(r"(多大|尺寸|纸张|板材|A[3-5]|B[45]|16\s*开)")
 _QA_THICKNESS_RE = re.compile(r"(厚度|多厚|1\s*[-–~]\s*2\s*mm)")
 _QA_DOMAIN_RE = re.compile(r"(定义域|x\s*(?:的)?(?:显示)?范围|视窗|区间)")
@@ -1506,11 +1549,16 @@ class TouchLearnAgent:
             or payload.get("circuit")
             or str(payload.get("template") or "").strip()
         )
-        # In the tactile-textbook mode a scanned sheet is a page to transcribe,
-        # not a picture to redraw.  A standalone photo stays a scene unless the
-        # user asks for a page (or also attached a document), because "simplify
-        # this drawing" is a figure request, not a typesetting request.
+        # In the tactile-textbook mode a page is a page to transcribe, not a
+        # picture to redraw.  That is now the default for a standalone image
+        # too: a photographed question must keep its text and its figure,
+        # instead of silently turning into a figure-only scene.  An explicit
+        # drawing request ("简化这张示意图", "识别这张电路图") still wins, and
+        # an explicitly chosen non-document subject is never overridden here.
         document_intent = wants_tactile or subject == "document"
+        explicit_scene = _looks_only_figure(text) or (
+            _looks_scene_request(text) and not _looks_document_request(text)
+        )
         page_images: list[Path] = []
         if (
             document_intent
@@ -1519,7 +1567,7 @@ class TouchLearnAgent:
             and not wants_reconstruct
         ):
             if scanned_pages:
-                if _looks_scene_request(text):
+                if explicit_scene:
                     images.extend(scanned_pages)
                 else:
                     page_images.extend(scanned_pages)
@@ -1528,12 +1576,18 @@ class TouchLearnAgent:
                 or has_document_upload
                 or _looks_document_request(text)
             )
-            if wants_page:
-                page_images.extend(
-                    draft_dir / str(item["path"])
-                    for item in files
-                    if item["extension"] in PAGE_IMAGE_EXTENSIONS
-                )
+            default_page = (
+                subject in {"", "auto", "document"}
+                and wants_tactile
+                and not explicit_scene
+            )
+            if wants_page or default_page:
+                if not explicit_scene:
+                    page_images.extend(
+                        draft_dir / str(item["path"])
+                        for item in files
+                        if item["extension"] in PAGE_IMAGE_EXTENSIONS
+                    )
         elif scanned_pages:
             # Outside the textbook mode the scanned page stays a source image
             # for the scene/robot reader, exactly as before.
@@ -1758,13 +1812,31 @@ class TouchLearnAgent:
                 subject = decision.subject
                 route = decision.to_dict()
 
+        # "只打印图形 / 不要文字" is a figure request even though the wording
+        # also contains document words such as "打印" and "文字".
+        if (
+            requested_subject in {"", "auto"}
+            and _looks_only_figure(text)
+            and not explicit_structure
+            and not wants_model3d
+            and not wants_reconstruct
+        ):
+            subject = "scene"
+            route = {
+                "subject": "scene",
+                "confidence": 0.9,
+                "reason": "用户明确只保留图形，按二维示意图生成。",
+                "provider": "mode",
+            }
+
         # The tactile-textbook mode owns text-bearing uploads.  A worksheet must
         # not be routed to scene just because its picture is prominent: the
         # body and the figure belong to one document, and printing only the
         # figure is what lost the text before.  A function/robot answer is only
         # overridden when the file really is a page and the user asked to print
         # it (or said nothing); "画出这个函数" must still draw the function.
-        page_override = subject in {"scene", "unsupported"} or (
+        body_is_page = bool(document_texts) and _page_has_body(extracted_body)
+        page_override = (subject in {"scene", "unsupported"} and body_is_page) or (
             subject in {"function", "robot"}
             and (not text or _looks_document_request(text))
             and _document_is_pagelike(extracted_body)
@@ -1776,7 +1848,8 @@ class TouchLearnAgent:
             and not wants_model3d
             and not wants_reconstruct
             and not explicit_structure
-            and (document_texts or payload.get("_document_source_missing"))
+            and not explicit_scene
+            and (body_is_page or payload.get("_document_source_missing"))
         ):
             subject = "document"
             route = {

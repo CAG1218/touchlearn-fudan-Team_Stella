@@ -123,6 +123,25 @@ class SanitizeTests(unittest.TestCase):
         self.assertEqual(clean, "3.5读作（ ），写作（ ）。")
         self.assertEqual(dropped, {})
 
+    def test_greek_letters_and_primes_keep_their_reading(self) -> None:
+        clean, substitutions, dropped = sanitize_text("α 角，μ 是摩擦因数，P′ = 30分。")
+        self.assertEqual(dropped, {})
+        self.assertIn("阿尔法", clean)
+        self.assertIn("缪", clean)
+        self.assertIn("P撇", clean)
+        self.assertEqual(substitutions.get("α"), 1)
+        self.assertEqual(substitutions.get("μ"), 1)
+
+    def test_option_and_question_dots_become_enumeration_marks(self) -> None:
+        spec = normalize_document(
+            "A. P′ = 30分\nB. α 角增大\n1. 求 μ 的值",
+            fallback_title="物理练习",
+        )
+        texts = [block["text"] for block in spec["blocks"]]
+        self.assertIn("A、P撇 = 30分", texts)
+        self.assertIn("B、阿尔法 角增大", texts)
+        self.assertIn("1、求 缪 的值", texts)
+
 
 class NormalizeTests(unittest.TestCase):
     def test_plain_text_splits_headings_and_questions(self) -> None:

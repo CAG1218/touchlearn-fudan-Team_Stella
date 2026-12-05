@@ -87,7 +87,7 @@ flowchart TB
 - `router.py`：意图分类与函数抽取，模型优先、关键词兜底。
 - `llm.py`：OpenAI 兼容传输，覆盖多家预置；不硬编码密钥。
 - `vision.py`：图片理解的任务提示与字段校验；未配置时明确返回“只留档”。
-- `documents.py`：PDF/DOCX/TXT/JSON 文字读取与场景 JSON 识别。
+- `documents.py`：PDF/DOCX/PPTX/XLSX/ODT/TXT/MD/CSV/HTML/RTF 的文字与内嵌图片读取、场景 JSON 识别；扫描页交由视觉模型转写。
 - `document.py`：盲文文档引擎；规范化、结构识别、按方换行、图形块绑定、按行数或按毫米分页与逐页排版。
 - `scene.py`：归一化场景、图元校验、5 个离线模板、场景讲解词。
 
@@ -153,12 +153,14 @@ flowchart TB
 
 | 扩展名 | 读取方式 |
 |---|---|
-| PNG/JPG/WEBP/BMP | 记录尺寸、色彩模式；视觉模型可选 |
-| PDF | `pypdf` 读文字层；无文字层明确提示扫描件 |
-| TXT/JSON | UTF-8/GB18030/UTF-16 解码，限 60,000 字符 |
+| PNG/JPG/WEBP/BMP/TIFF | 记录尺寸、色彩模式；视觉模型可选，扫描页交给视觉模型转写 |
+| PDF | `pypdf` 读文字层，PyMuPDF 抽取内嵌/整页图形；无文字层按扫描件渲染成页面图片 |
+| DOCX | `word/document.xml` 正文 + 关系表抽取内嵌图片，图片位置插入 `[[图]]` |
+| PPTX / XLSX / ODT | 逐页/逐表读取文字与图片；XLSX 用 `openpyxl`，缺失时回退 zip XML |
+| TXT/MD/CSV/HTML/RTF | 文本解码（UTF-8/GB18030/UTF-16），HTML 解析 `<img>`，限 80,000 字符 |
 | STL/OBJ | 本地解析三角面、包围盒、水密性 |
 
-文本内容会拼进本次请求的文字上下文，所以用户可以直接上传一份练习册文本，不必再手打一遍。JSON/TXT 中如果含有 `blocks` 场景对象，会被识别为显式场景，跳过模型生成。
+正文与图会一起进入文档引擎：文字按盲文方数换行，内嵌图片和扫描页图形作为 `[[图]]` 绑定到阅读顺序，逐页排版并每页输出 STL。上传内容只作为文档正文，不会被当成用户指令。JSON/TXT 中如果含有 `blocks` 场景对象，会被识别为显式场景，跳过模型生成。
 
 ### 4.2 路由
 

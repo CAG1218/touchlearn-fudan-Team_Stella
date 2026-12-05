@@ -7,7 +7,7 @@
   const MAX_FILE = 30 * 1024 * 1024;
   const MAX_TOTAL = 80 * 1024 * 1024;
   const MAX_FILES = 12;
-  const ACCEPT = ".png,.jpg,.jpeg,.webp,.bmp,.pdf,.docx,.stl,.obj,.json,.txt,.md";
+  const ACCEPT = ".png,.jpg,.jpeg,.webp,.bmp,.gif,.tif,.tiff,.pdf,.docx,.pptx,.xlsx,.odt,.stl,.obj,.json,.txt,.md,.csv,.html,.htm,.rtf";
   const ALLOWED = new Set(ACCEPT.split(","));
 
   const SUBJECT_LABEL = {
@@ -1261,7 +1261,7 @@
     for (const file of incoming) {
       const ext = fileExt(file.name);
       if (!ALLOWED.has(ext)) {
-        toast(`不支持 ${ext || "该文件"}。可上传图片、PDF、STL、OBJ、TXT 或 JSON。`, true);
+        toast(`不支持 ${ext || "该文件"}。可上传图片、PDF、Word、PPT、Excel、TXT、CSV、HTML、RTF、STL 或 OBJ。`, true);
         continue;
       }
       if (state.files.length >= MAX_FILES) {
@@ -1427,7 +1427,7 @@
       const fields = draft.fields || {};
       const stats = fields.document_stats || {};
       if (!draft.ready) {
-        return "我读到的是要打印的正文，但这次没能排出可靠版面。请直接粘贴文字，或上传含文字的 PDF / DOCX / TXT，我会按中文盲文逐方转写。";
+        return "我读到的是要打印的正文，但这次没能排出可靠版面。请直接粘贴文字，或上传 PDF / Word / PPT / Excel / 图片，我会先提取正文与图片，再按中文盲文逐方转写。";
       }
       return `我把正文排成了 ${stats.paper || "A4"} 盲文文档，共 ${Number(stats.pages || 0)} 页，每行 ${Number(stats.cells_per_line || 0)} 方、行距 ${fmtNumber(stats.line_pitch_mm, 1)} mm。正文可以在这里直接修改；盲文由确定性编码器逐字转写，点径和间距不随文字缩放。`;
     }
@@ -1837,7 +1837,7 @@
     const text = typeof fields.document_text === "string" ? fields.document_text : "";
     if (!fields.document || !text) {
       return `
-        <div class="callout bad"><strong>还没有可排版的正文。</strong> 请粘贴文字，或上传含文字的 PDF / DOCX / TXT；扫描版 PDF 需要先做 OCR，否则没有可提取的文字。</div>
+        <div class="callout bad"><strong>还没有可排版的正文。</strong> 请粘贴文字，或上传 PDF / Word / PPT / Excel / 图片；扫描件会由视觉模型逐页转写，未配置视觉模型时无法识别图片里的文字。</div>
         <p class="hint-line">盲文文档按行排版：每方是一个声母、韵母或声调符号。点径、行距和方距是固定物理尺寸，不会因为文字多就被压缩。</p>
       `;
     }
@@ -2881,7 +2881,7 @@
       const preview = documentPreviewState(card);
       if (!fields.document) {
         ok = false;
-        reason = "还没有可排版的正文，请粘贴文字或上传含文字的 PDF / DOCX / TXT。";
+        reason = "还没有可排版的正文，请粘贴文字或上传 PDF / Word / PPT / Excel / 图片。";
       } else if (!textarea || !textarea.value.trim()) {
         ok = false;
         reason = "正文不能为空。";

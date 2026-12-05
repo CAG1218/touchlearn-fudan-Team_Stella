@@ -131,7 +131,7 @@ from .standards import (
     rules_registry,
     standards_registry,
 )
-from .vision import interpret_image, vision_status
+from .vision import interpret_image, interpret_page, vision_status
 from .volumetric import (
     VolumeResult,
     build_robot_volume,
@@ -143,9 +143,18 @@ from .volumetric import (
 
 Progress = Callable[[int, str], None]
 
+# Every format the document extractor can read.  A textbook upload is allowed
+# to be a Word file, a slide deck, a workbook, a web page or a scanned image;
+# rejecting it at the upload gate would force the user to convert it first.
+DOCUMENT_UPLOADS = {
+    ".pdf", ".docx", ".pptx", ".xlsx", ".odt",
+    ".txt", ".md", ".json", ".csv", ".html", ".htm", ".rtf",
+}
+PAGE_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 ALLOWED_UPLOADS = {
-    ".png", ".jpg", ".jpeg", ".webp", ".bmp",
-    ".pdf", ".stl", ".obj", ".txt", ".json", ".docx", ".md",
+    *DOCUMENT_UPLOADS,
+    *PAGE_IMAGE_EXTENSIONS,
+    ".stl", ".obj",
 }
 MAX_FILE_BYTES = 30 * 1024 * 1024
 MAX_TOTAL_BYTES = 80 * 1024 * 1024
@@ -225,6 +234,20 @@ def _document_figures(payload: dict[str, Any]) -> list[Any]:
     return [item for item in figures if item]
 
 
+def _figure_is_typesettable(item: dict[str, Any]) -> tuple[bool, str]:
+    """Check one vision-produced figure against the deterministic engine.
+
+    A malformed model reply must cost only its own figure; the page text still
+    prints.  The check runs the same normaliser the document builder uses, so a
+    figure that passes here cannot fail later during build.
+    """
+    try:
+        normalize_document("[[图]]", fallback_title="图形", figures=[item])
+        return True, ""
+    except (DocumentError, ValueError) as error:
+        return False, str(error)
+
+
 def _document_figure_summary(result: Any) -> list[dict[str, Any]]:
     """Per-page list of embedded figures, for the UI and the build record."""
     return [
@@ -294,10 +317,19 @@ def _document_spec(payload: dict[str, Any]) -> dict[str, Any]:
             )
     elif structured is not None:
         spec = structured
+    elif payload.get("_document_source_missing"):
+        # Files were attached but produced no body.  Falling back to
+        # ``payload["text"]`` here is exactly what printed the user's
+        # instruction as the worksheet; refuse instead and say why.
+        raise DocumentError(
+            "已收到上传文件，但没有提取到可排版的文字或图形。"
+            "请确认文件不是加密、空白或纯照片；扫描件请保证清晰、正向、单页，"
+            "也可以把正文直接粘贴到输入框。"
+        )
     else:
         plain = str(payload.get("text") or "").strip()
         if not plain:
-            raise DocumentError("没有可排版的正文。请粘贴文字，或上传含文字的 PDF/DOCX/TXT。")
+            raise DocumentError("没有可排版的正文。请粘贴文字，或上传含文字与图形的 PDF/DOCX/PPTX/XLSX/TXT。")
         spec = normalize_document(plain, fallback_title=title or "盲文文档", figures=figures)
     if title:
         spec["title"] = title
@@ -573,6 +605,76 @@ def _looks_model3d(text: str) -> bool:
             "模型",
         )
     )
+
+
+# A photo in the textbook mode is ambiguous: it can be a worksheet to
+# transcribe or a drawing to redraw.  These two word lists are the smallest
+# reliable signal for that split; everything else stays a scene, as before.
+_SCENE_REQUEST_WORDS = (
+    "简化",
+    "示意图",
+    "电路图",
+    "几何图",
+    "坐标图",
+    "画一个",
+    "画一张",
+    "绘制",
+    "结构图",
+    "流程图",
+)
+_DOCUMENT_REQUEST_WORDS = (
+    "打印",
+    "排版",
+    "试卷",
+    "试题",
+    "题目",
+    "选择题",
+    "填空题",
+    "解答题",
+    "判断题",
+    "应用题",
+    "课文",
+    "课本",
+    "教材",
+    "讲义",
+    "练习册",
+    "这一页",
+    "这页",
+    "整页",
+    "全文",
+    "正文",
+    "段落",
+    "短文",
+    "阅读材料",
+    "文档",
+    "作业",
+)
+
+
+def _looks_scene_request(text: str) -> bool:
+    return any(word in (text or "") for word in _SCENE_REQUEST_WORDS)
+
+
+def _looks_document_request(text: str) -> bool:
+    return any(word in (text or "") for word in _DOCUMENT_REQUEST_WORDS)
+
+
+def _document_is_pagelike(text: str) -> bool:
+    """True when extracted text is a worksheet, not one bare exercise.
+
+    A file holding only "画出函数 y=x^2-2x-3 的图像" is still a function
+    request.  Three or more lines, an A/B/C option column, two sentences or a
+    numbered question mean the file is a page to typeset.
+    """
+    value = (text or "").strip()
+    if not value:
+        return False
+    lines = [line for line in value.splitlines() if line.strip()]
+    if len(lines) >= 3:
+        return True
+    if re.search(r"(?m)^\s*(?:[A-D][.．、]|\d{1,3}[.．、])", value):
+        return True
+    return value.count("。") >= 2
 
 
 def _short_title(value: str) -> str:
@@ -935,7 +1037,7 @@ def _prune_questions(draft: Draft, payload: dict[str, Any]) -> list[str]:
     has_expression = bool(str(fields.get("expression") or "").strip())
     has_domain = "x_min" in fields or bool(fields.get("auto_window"))
     has_images = any(
-        str(item.get("extension") or "").lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+        str(item.get("extension") or "").lower() in PAGE_IMAGE_EXTENSIONS
         for item in (draft.files or [])
         if isinstance(item, dict)
     )
@@ -1213,7 +1315,7 @@ class TouchLearnAgent:
         each draft self-contained while the original stays untouched.
         """
         copied: list[dict[str, Any]] = []
-        extensions = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+        extensions = PAGE_IMAGE_EXTENSIONS
         for index, item in enumerate(previous.get("files") or []):
             if not isinstance(item, dict) or item.get("skip_for_reconstruction"):
                 continue
@@ -1301,7 +1403,7 @@ class TouchLearnAgent:
             or ""
         ).strip()
         new_subject_request = _looks_like_new_subject(raw_text)
-        image_extensions = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+        image_extensions = PAGE_IMAGE_EXTENSIONS
         has_new_images = any(item["extension"] in image_extensions for item in files)
         same_product = (
             (previous_subject == "reconstruct" and wants_reconstruct)
@@ -1329,7 +1431,7 @@ class TouchLearnAgent:
         images = [
             draft_dir / str(item["path"])
             for item in files
-            if item["extension"] in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+            if item["extension"] in PAGE_IMAGE_EXTENSIONS
             and not item.get("skip_for_reconstruction")
         ]
         scanned_pages: list[Path] = []
@@ -1342,16 +1444,22 @@ class TouchLearnAgent:
             or ""
         ).strip()
 
-        # Text-bearing uploads are part of the request.  Images and meshes are
-        # handled by their own readers; PDF/TXT/JSON/DOCX/MD are read here so a
-        # user can drop a worksheet or a scene JSON without retyping its content.
+        # Text-bearing uploads are part of the request.  Every format the
+        # extractor understands is read here: a worksheet, a slide deck, a
+        # workbook, a web page or a scanned PDF all arrive as plain text plus
+        # the images embedded in them.  The user's instruction never becomes
+        # the document body; it is only used to understand the request.
         document_texts: list[str] = []
         document_notes: list[str] = []
+        document_figures: list[dict[str, Any]] = []
+        document_titles: list[str] = []
+        has_document_upload = False
         scene_document: dict[str, Any] | None = None
         scene_document_name = ""
         for item in files:
-            if item["extension"] not in {".pdf", ".txt", ".json", ".docx", ".md"}:
+            if item["extension"] not in DOCUMENT_UPLOADS:
                 continue
+            has_document_upload = True
             document = extract_document(
                 draft_dir / str(item["path"]),
                 raster_dir=draft_dir / "pages",
@@ -1368,29 +1476,113 @@ class TouchLearnAgent:
                 document_notes.append(f"{item['name']}：{document.message}")
                 continue
             if not document.text.strip():
-                document_notes.append(f"{item['name']}：{document.message}")
-                continue
-            document_texts.append(document.text)
-            suffix = "（内容较长，已截断）" if document.truncated else ""
-            document_notes.append(f"已读取 {item['name']} 的文本：{len(document.text)} 字符{suffix}。")
-            if item["extension"] in {".txt", ".json"} and scene_document is None:
-                candidate = scene_from_text(document.text)
-                if candidate is not None:
-                    scene_document = candidate
-                    scene_document_name = str(item["name"])
+                document_notes.append(f"{item['name']}：没有可提取的文字（{document.message}）。")
+            else:
+                document_texts.append(document.text)
+                suffix = "（内容较长，已截断）" if document.truncated else ""
+                document_notes.append(
+                    f"已读取 {item['name']} 的正文：{len(document.text)} 字符{suffix}，"
+                    f"内嵌图片 {len(document.figure_images)} 张。"
+                )
+                if item["extension"] in {".txt", ".json"} and scene_document is None:
+                    candidate = scene_from_text(document.text)
+                    if candidate is not None:
+                        scene_document = candidate
+                        scene_document_name = str(item["name"])
+            for raw_figure in document.figure_images:
+                figure_path = Path(raw_figure)
+                if figure_path.is_file():
+                    document_figures.append({"path": figure_path, "name": str(item["name"])})
         if scanned_pages:
-            images.extend(scanned_pages)
             document_notes.append(
-                f"已把 {len(scanned_pages)} 页扫描 PDF 转成图片，交给视觉模型重建结构；图片不会被逐像素描摹。"
+                f"已把 {len(scanned_pages)} 页扫描件转成图片，交给视觉模型逐页转写文字和图形。"
             )
-        if document_texts:
-            joined = "\n\n".join(document_texts).strip()
-            payload["document_text"] = joined
-            text = f"{text}\n\n{joined}".strip() if text else joined
-            payload["text"] = text
         if scene_document is not None and not payload.get("scene") and not payload.get("template"):
             payload["scene"] = scene_document
             document_notes.append(f"已将 {scene_document_name} 识别为场景结构，按其中的图块与阅读顺序排版。")
+
+        explicit_structure = bool(
+            payload.get("scene")
+            or payload.get("circuit")
+            or str(payload.get("template") or "").strip()
+        )
+        # In the tactile-textbook mode a scanned sheet is a page to transcribe,
+        # not a picture to redraw.  A standalone photo stays a scene unless the
+        # user asks for a page (or also attached a document), because "simplify
+        # this drawing" is a figure request, not a typesetting request.
+        document_intent = wants_tactile or subject == "document"
+        page_images: list[Path] = []
+        if (
+            document_intent
+            and not explicit_structure
+            and not wants_model3d
+            and not wants_reconstruct
+        ):
+            if scanned_pages:
+                if _looks_scene_request(text):
+                    images.extend(scanned_pages)
+                else:
+                    page_images.extend(scanned_pages)
+            wants_page = (
+                subject == "document"
+                or has_document_upload
+                or _looks_document_request(text)
+            )
+            if wants_page:
+                page_images.extend(
+                    draft_dir / str(item["path"])
+                    for item in files
+                    if item["extension"] in PAGE_IMAGE_EXTENSIONS
+                )
+        elif scanned_pages:
+            # Outside the textbook mode the scanned page stays a source image
+            # for the scene/robot reader, exactly as before.
+            images.extend(scanned_pages)
+        auto_figures: list[dict[str, Any]] = []
+        if page_images:
+            page_texts, page_figures, page_titles, page_notes = self._understand_pages(
+                page_images, selection=selection, hint=text
+            )
+            document_texts.extend(page_texts)
+            auto_figures.extend(page_figures)
+            document_titles.extend(page_titles)
+            document_notes.extend(page_notes)
+        if document_figures and not explicit_structure and document_intent:
+            figure_items, figure_notes = self._understand_figures(
+                document_figures, selection=selection
+            )
+            auto_figures.extend(figure_items)
+            document_notes.extend(figure_notes)
+        if auto_figures:
+            existing = payload.get("figures")
+            if isinstance(existing, str):
+                try:
+                    existing = json.loads(existing)
+                except json.JSONDecodeError:
+                    existing = None
+            if isinstance(existing, dict):
+                existing = [existing]
+            payload["figures"] = list(existing or []) + auto_figures
+        if document_texts:
+            joined = "\n\n".join(document_texts).strip()
+            payload["document_text"] = joined
+            if not str(payload.get("title") or "").strip() and document_titles:
+                payload["title"] = document_titles[0]
+            document_notes.append(
+                "已把上传文件里的正文与图形合成一份文档；你的提示只用于理解需求，不会排进正文。"
+            )
+        elif page_images or document_figures:
+            # A page can legitimately be figure-only.  Reserve its markers so
+            # the user's instruction can never be mistaken for the body.
+            if auto_figures:
+                payload["document_text"] = "\n".join("[[图]]" for _ in auto_figures)
+                document_notes.append("文件里没有可读文字，只有图形；已按图形单独排版。")
+            else:
+                payload["_document_source_missing"] = True
+        elif has_document_upload:
+            payload["_document_source_missing"] = True
+        if document_notes:
+            payload["_document_notes"] = document_notes
 
         # A paper choice may come from the composer chip or from the sentence
         # itself ("换成 A4 纸").  Normalise it once so every build path sees the
@@ -1475,6 +1667,16 @@ class TouchLearnAgent:
         )
         routing_known = _known_state(payload, known_fields)
 
+        # The instruction describes what to do, the extracted text describes
+        # what to print.  Routing needs both: a standalone .txt holding
+        # "画出函数 y=x^2-2x-3 的图像" is a function request even though the
+        # composer box was empty.  The instruction alone still reaches the
+        # document engine as the body-less request, so this copy is routing-only.
+        routing_text = text
+        extracted_body = str(payload.get("document_text") or "").strip()
+        if extracted_body:
+            routing_text = f"{text}\n\n{extracted_body}".strip()
+
         route: dict[str, Any] | None = None
         if subject in {"", "auto"}:
             has_scene = (
@@ -1541,7 +1743,7 @@ class TouchLearnAgent:
                 }
             else:
                 decision = classify_request(
-                    text,
+                    routing_text,
                     files=files,
                     images=images,
                     has_expression=bool(str(payload.get("expression") or "").strip()),
@@ -1555,6 +1757,34 @@ class TouchLearnAgent:
                 )
                 subject = decision.subject
                 route = decision.to_dict()
+
+        # The tactile-textbook mode owns text-bearing uploads.  A worksheet must
+        # not be routed to scene just because its picture is prominent: the
+        # body and the figure belong to one document, and printing only the
+        # figure is what lost the text before.  A function/robot answer is only
+        # overridden when the file really is a page and the user asked to print
+        # it (or said nothing); "画出这个函数" must still draw the function.
+        page_override = subject in {"scene", "unsupported"} or (
+            subject in {"function", "robot"}
+            and (not text or _looks_document_request(text))
+            and _document_is_pagelike(extracted_body)
+        )
+        if (
+            requested_subject in {"", "auto"}
+            and page_override
+            and document_intent
+            and not wants_model3d
+            and not wants_reconstruct
+            and not explicit_structure
+            and (document_texts or payload.get("_document_source_missing"))
+        ):
+            subject = "document"
+            route = {
+                "subject": "document",
+                "confidence": 0.9,
+                "reason": "上传的是教材/试卷内容，已提取正文与图形并交给盲文文档引擎。",
+                "provider": "mode",
+            }
 
         # A pure parameter edit belongs to the board it edits, no matter what a
         # state-blind classifier thinks.  "定义域改为（-2，4）" carries no
@@ -1745,6 +1975,130 @@ class TouchLearnAgent:
             effort=selection.get("effort") or None,
         )
 
+    def _understand_pages(
+        self,
+        paths: Sequence[Path],
+        *,
+        selection: dict[str, Any] | None = None,
+        hint: str = "",
+    ) -> tuple[list[str], list[dict[str, Any]], list[str], list[str]]:
+        """Transcribe uploaded pages into document text plus figure structures.
+
+        The vision model only reads the page; the deterministic document engine
+        still decides where every braille cell goes.  A page that cannot be
+        read is reported with its name instead of quietly becoming a blank
+        plate or a figure-only plate.
+        """
+        selection = selection or {}
+        texts: list[str] = []
+        figures: list[dict[str, Any]] = []
+        titles: list[str] = []
+        notes: list[str] = []
+        for index, path in enumerate(paths, start=1):
+            if not path.is_file():
+                continue
+            result = interpret_page(
+                path,
+                hint=hint,
+                model=selection.get("vision_model") or None,
+                effort=selection.get("effort") or None,
+            )
+            if not result.ok:
+                notes.append(f"第 {index} 页（{path.name}）未能转写：{result.message}")
+                continue
+            data = result.data
+            body = str(data.get("body") or "").strip()
+            title = re.sub(r"\s+", " ", str(data.get("title") or "")).strip()
+            if title and title not in titles:
+                titles.append(title[:60])
+            caption = re.sub(r"\s+", " ", str(data.get("caption") or "")).strip()
+            kind = str(data.get("figure_kind") or "").strip().lower()
+            figure = data.get("figure")
+            if isinstance(figure, dict) and figure:
+                item = (
+                    {"circuit": figure}
+                    if kind == "circuit"
+                    else {"roadmap": figure}
+                    if kind == "roadmap"
+                    else {"scene": figure}
+                )
+                if caption:
+                    item["text"] = caption
+                ok, reason = _figure_is_typesettable(item)
+                if not ok:
+                    notes.append(
+                        f"第 {index} 页（{path.name}）的图形无法排版（{reason}），文字仍会保留。"
+                    )
+                    figure = None
+            if isinstance(figure, dict) and figure:
+                figures.append(item)
+                if "[[图]]" not in body and "【图" not in body:
+                    body = f"{body}\n[[图]]".strip() if body else "[[图]]"
+                if caption:
+                    body = f"{body}\n{caption}".strip() if body else caption
+            if body:
+                texts.append(body)
+            else:
+                notes.append(f"第 {index} 页（{path.name}）没有识别出可排版的文字，只保留图形。")
+            for note in (data.get("notes") or [])[:3]:
+                if isinstance(note, str) and note.strip():
+                    notes.append(f"第 {index} 页：{note.strip()[:160]}")
+        return texts, figures, titles, notes
+
+    def _understand_figures(
+        self,
+        figures: Sequence[dict[str, Any]],
+        *,
+        selection: dict[str, Any] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Turn embedded raster figures into tactile structure.
+
+        A picture inside a DOCX/PDF/PPTX is pixels; the document engine only
+        typesets scenes.  One vision pass per figure converts it, and a figure
+        that cannot be read is reported rather than printed as a grey block.
+        """
+        selection = selection or {}
+        items: list[dict[str, Any]] = []
+        notes: list[str] = []
+        for index, entry in enumerate(figures, start=1):
+            path = entry.get("path")
+            name = str(entry.get("name") or "")
+            if not isinstance(path, Path) or not path.is_file():
+                continue
+            result = interpret_page(
+                path,
+                hint=f"这是从 {name or '上传文件'} 中提取的第 {index} 张图，只需转写图中的图形。",
+                model=selection.get("vision_model") or None,
+                effort=selection.get("effort") or None,
+            )
+            if not result.ok:
+                notes.append(f"{name or '上传文件'} 的第 {index} 张图未能转成触觉图形：{result.message}")
+                continue
+            data = result.data
+            kind = str(data.get("figure_kind") or "").strip().lower()
+            figure = data.get("figure")
+            if not isinstance(figure, dict) or not figure:
+                notes.append(f"{name or '上传文件'} 的第 {index} 张图没有可用的图形结构，已跳过。")
+                continue
+            item = (
+                {"circuit": figure}
+                if kind == "circuit"
+                else {"roadmap": figure}
+                if kind == "roadmap"
+                else {"scene": figure}
+            )
+            caption = re.sub(r"\s+", " ", str(data.get("caption") or "")).strip()
+            if caption:
+                item["text"] = caption
+            ok, reason = _figure_is_typesettable(item)
+            if not ok:
+                notes.append(
+                    f"{name or '上传文件'} 的第 {index} 张图无法排版（{reason}），已跳过。"
+                )
+                continue
+            items.append(item)
+        return items, notes
+
     def _save_uploads(self, raw_files: Sequence[Any], uploads_dir: Path) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         total = 0
@@ -1754,7 +2108,11 @@ class TouchLearnAgent:
             name = _upload_name(str(item.get("name") or f"upload-{index + 1}"), f"upload-{index + 1}")
             extension = Path(name).suffix.lower()
             if extension not in ALLOWED_UPLOADS:
-                raise ValueError(f"不支持的文件类型：{extension or '未知'}（支持 PNG/JPG/PDF/STL/OBJ/TXT/JSON）")
+                raise ValueError(
+                    "不支持的文件类型："
+                    f"{extension or '未知'}（支持 PDF/DOCX/PPTX/XLSX/ODT/TXT/MD/CSV/HTML/RTF、"
+                    "PNG/JPG/TIFF 等图片，以及 STL/OBJ）"
+                )
             data = item.get("data")
             if not isinstance(data, str):
                 continue
@@ -1775,7 +2133,7 @@ class TouchLearnAgent:
                 "sha256": hashlib.sha256(content).hexdigest(),
                 "extension": extension,
             }
-            if extension in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
+            if extension in PAGE_IMAGE_EXTENSIONS:
                 info["image"] = _image_info(target)
             elif extension in {".stl", ".obj"}:
                 info["mesh"] = _mesh_info(target)
@@ -1930,7 +2288,13 @@ class TouchLearnAgent:
             fields["paper"] = payload["paper"]
         if payload.get("thickness_mm") is not None:
             fields["thickness_mm"] = payload["thickness_mm"]
-        raw_text = str(payload.get("text") or payload.get("prompt") or payload.get("request") or "").strip()
+        raw_text = str(
+            payload.get("text")
+            or payload.get("prompt")
+            or payload.get("request")
+            or payload.get("document_text")
+            or ""
+        ).strip()
         if not expression_text and raw_text:
             try:
                 parse_curve(raw_text)
@@ -1985,7 +2349,7 @@ class TouchLearnAgent:
                                 )
                     elif candidate.get("message"):
                         notes.append(str(candidate["message"]))
-        images = [item for item in files if item["extension"] in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}]
+        images = [item for item in files if item["extension"] in PAGE_IMAGE_EXTENSIONS]
         vision_confidence = 0.0
         if not expression_text and images:
             candidate = self._vision_candidate(draft_id, images[0], "function", selection=selection)
@@ -2166,7 +2530,7 @@ class TouchLearnAgent:
             output_mode = ""
             questions.append("请选择输出形态：三维立体缩小模型，还是刻在板子上的浮雕示意图？")
 
-        images = [item for item in files if item["extension"] in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}]
+        images = [item for item in files if item["extension"] in PAGE_IMAGE_EXTENSIONS]
         spec_payload = payload.get("spec")
         description_text = str(payload.get("description") or "").strip()
         vision_confidence = 0.0
@@ -2596,7 +2960,7 @@ class TouchLearnAgent:
         if len(images) != 1:
             return list(images), []
         source = Path(images[0])
-        if source.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
+        if source.suffix.lower() not in PAGE_IMAGE_EXTENSIONS:
             return list(images), []
         try:
             crops = split_multiview_sheet(source, draft_dir / "views")
@@ -3286,7 +3650,9 @@ class TouchLearnAgent:
             "paper": payload.get("paper") or "",
             "thickness_mm": payload.get("thickness_mm"),
         }
-        notes: list[str] = []
+        notes: list[str] = [
+            str(note) for note in (payload.get("_document_notes") or []) if str(note).strip()
+        ]
         questions: list[str] = []
         try:
             spec = _document_spec(payload)
@@ -3300,7 +3666,7 @@ class TouchLearnAgent:
                 confidence=0.3,
                 ready=False,
                 fields=fields,
-                questions=[str(error), "请粘贴需要打印的正文，或上传含文字的 PDF/DOCX/TXT。"],
+                questions=[str(error), "请粘贴需要打印的正文，或上传含文字与图形的 PDF/DOCX/PPTX/XLSX/扫描页。"],
                 notes=["盲文文档引擎只做确定性排版；没有正文时不会生成空板。"],
                 files=files,
             )
@@ -3424,7 +3790,7 @@ class TouchLearnAgent:
         images = [
             uploads_dir.parent / str(item["path"])
             for item in files
-            if item["extension"] in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+            if item["extension"] in PAGE_IMAGE_EXTENSIONS
         ]
         if not images:
             raise ValueError("请先上传一张电路图图片（PNG/JPG/WebP）。")

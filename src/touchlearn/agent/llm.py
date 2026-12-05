@@ -245,6 +245,8 @@ MIME_OVERRIDES = {
     ".webp": "image/webp",
     ".bmp": "image/bmp",
     ".gif": "image/gif",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
 }
 
 

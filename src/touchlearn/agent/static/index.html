@@ -116,7 +116,7 @@
               <span class="suggestion-icon gray"><svg class="icon"><use href="#icon-upload"/></svg></span>
               <span class="upload-caption">从教材图片开始</span>
             </span>
-            <span class="suggestion-copy"><strong>上传教材</strong><small>电路图进入编辑器；论文/试卷可转逐页盲文板；支持 PDF / DOCX / STL / JSON</small></span>
+            <span class="suggestion-copy"><strong>上传教材</strong><small>自动提取正文与图片并逐页排成盲文板；支持 PDF / Word / PPT / Excel / 图片 / TXT</small></span>
           </button>
         </div>
         <p class="suggestion-hint">函数与机械臂示例只填入输入框；电路示例直接打开可编辑图形，元件位置和导线都已预置。</p>
@@ -124,7 +124,7 @@
         <div class="welcome-foot">
           <span>支持</span>
           <span class="capability">图片</span>
-          <span class="capability">PDF / DOCX</span>
+          <span class="capability">PDF / Word / PPT / Excel</span>
           <span class="capability">函数</span>
           <span class="capability">STL / OBJ</span>
           <span class="capability">盲文试卷 / 文档</span>
@@ -239,7 +239,7 @@
     </footer>
   </div>
 
-  <input type="file" id="fileInput" multiple hidden accept=".png,.jpg,.jpeg,.webp,.bmp,.pdf,.docx,.stl,.obj,.json,.txt,.md">
+  <input type="file" id="fileInput" multiple hidden accept=".png,.jpg,.jpeg,.webp,.bmp,.gif,.tif,.tiff,.pdf,.docx,.pptx,.xlsx,.odt,.stl,.obj,.json,.txt,.md,.csv,.html,.htm,.rtf">
 
   <div class="login-overlay hidden" id="loginOverlay">
     <div class="login-card">

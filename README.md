@@ -26,7 +26,7 @@ TouchLearn 不是两个写死的案例。它是一套通用的“理解 → 确�
 | “太阳系3D模型”“八大行星” | 行星数量、相对半径、轨道、中文名称 | 带底座和底座外缘盲文图例的立体 STL |
 | 其他立体需求（机械臂、水杯、地球仪、台灯、火箭等） | 对象描述与关键特征，整理成生成提示词 | 三维生成模型输出完整网格，本地统一加标题、底座和方向适配 |
 | 同一物体的 1–4 张照片 + “保留羽毛，展开翅膀，高 120 毫米” | 重建对象、保留/调整项、高度、底座、盲文名称 | 带纹理 GLB + 带底座/盲文标注的可打印 STL |
-| PDF / TXT / JSON / DOCX | 文字层或扫描页图像、场景结构 | 盲文文档板（逐页）、函数、机械臂、场景或 3D 草稿 |
+| PDF / DOCX / PPTX / XLSX / ODT / TXT / MD / CSV / HTML / RTF / 图片 | 文字层、内嵌图片、扫描页图像、场景结构 | 盲文文档板（逐页）、函数、机械臂、场景或 3D 草稿 |
 | 无法结构化的散文 | 明确拒绝 | 不生成无意义的板子 |
 
 输出统一包含：`model.stl`、`preview.svg`、`compliance.json/md`、`diagram.json`（平面板）或 `model_spec.json`（3D 模型）、`decision_trace.json`、`manifest.json`、中文音频脚本与播放页、二维码贴纸、打印说明。文字生成三维模型时额外输出 `generation.json`、`model_textured.glb`（若服务返回）、`model_view.html`；照片级重建还会额外输出 `model_textured.glb`、`thumbnail.png`、`photo_view.html` 和 `reconstruction.json`。同时勾选两类产物时，3D 作业里还会额外生成 `plate_model.stl`、`plate_preview.svg` 和 `plate_diagram.json` 作为配套总览板。用户拿 STL 去自己的切片软件和打印机，主链路到下载为止。另有一个**默认关闭的可选扩展**：管理员配置 OctoPrint 或 Klipper / Moonraker 后，作业卡上可以“发送到打印机”，服务端先做文件格式、文件体积、三角面数量、打印床贴合和合规结论五项检查，用户确认后才上传并请求开始打印；未开启时只做演练，不连接任何设备。详见 [docs/printer-integration.md](docs/printer-integration.md)。
@@ -137,7 +137,7 @@ python -m unittest discover -t . -s tests
 
 ```mermaid
 flowchart LR
-    A[图片 / PDF / TXT / JSON / STL / OBJ / 文字] --> B[本地解析]
+    A[PDF / DOCX / PPTX / XLSX / ODT / TXT / MD / CSV / HTML / RTF / 图片 / STL / OBJ / 文字] --> B[本地解析]
     B --> C{路由}
     C -->|显式解析式| D[函数引擎]
     C -->|机械臂规格| E[运动链引擎]
@@ -161,7 +161,8 @@ flowchart LR
 - **模型不改合规结论**。PASS / DEVIATION / NEEDS_REVIEW / FAIL 全部由本地规则引擎产生。
 - **先确认再构建**。草稿可改函数视窗、机械臂参数、场景标题；未确认不生成 STL。
 - **离线可复现**。三角化、棱柱、STL、盲文和笔画字体用标准库实现；5 个模板断网可用。
-- **不确定就拒绝**。看不清的图片、无法光栅化或整页空白的 PDF、无法结构化的散文，不会被硬编成一个结构。有文字层时直接读文字；没有文字层的扫描件会先用 PyMuPDF（或 poppler）渲染成页面图片，再交给视觉模型理解，而不是假装读到了文字。
+- **文字与图一起提取**。PDF/DOCX/PPTX/XLSX/ODT/TXT/MD/CSV/HTML/RTF 会直接读出正文，并把内嵌图片抽出来交给视觉模型转成可排版的图形块；带文字层的 PDF 同时保留正文与矢量图；没有文字层的扫描件或拍照页先用 PyMuPDF（或 poppler）渲染成页面图片，再交给视觉模型理解。图与正文一起按阅读顺序排进盲文文档板，逐页出 STL，而不是只印图或只印字。
+- **不确定就拒绝**。看不清的图片、无法光栅化或整页空白的 PDF、无法结构化的散文，不会被硬编成一个结构；视觉模型返回的图形若无法通过排版校验，会明确提示并保留文字，而不是让整页构建失败。
 
 ## 通用场景编译器
 

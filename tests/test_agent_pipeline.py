@@ -14,6 +14,7 @@ from tests import EXAMPLES  # noqa: F401  (ensures src is on sys.path)
 from touchlearn.agent.agent import TouchLearnAgent
 from touchlearn.agent.router import RouteDecision
 from touchlearn.agent.scene import SceneGeneration
+from touchlearn.agent.vision import VisionResult
 from touchlearn.layout import build_layout
 from touchlearn.model import diagram_from_dict
 from touchlearn.paper import PAPER_ORDER
@@ -215,6 +216,47 @@ class AgentPipelineTests(unittest.TestCase):
         self.assertIn("X^2-2X-3", draft["fields"]["expression"])
         self.assertEqual(draft["files"][0]["document"]["ok"], True)
 
+    def test_document_upload_prints_the_file_body_not_the_instruction(self) -> None:
+        content = (
+            "物理练习\n"
+            "1、如图，质量 m 的物体沿倾角 alpha 的斜面匀速上滑。\n"
+            "A、30 N\n"
+            "B、40 N"
+        ).encode("utf-8")
+        draft = self.agent.analyze(
+            {
+                "subject": "auto",
+                "text": "把这份试卷完整打印成盲文",
+                "files": [{"name": "sheet.txt", "data": base64.b64encode(content).decode("ascii")}],
+            }
+        )
+        self.assertEqual(draft["subject"], "document")
+        fields = draft["fields"]
+        self.assertIn("沿倾角", fields["document_text"])
+        self.assertNotIn("把这份试卷", fields["document_text"])
+        self.assertEqual(
+            [block["type"] for block in fields["document"]["blocks"] if block["type"] == "option"],
+            ["option", "option"],
+        )
+
+    def test_function_worksheet_with_options_is_printed_as_a_page(self) -> None:
+        content = (
+            "课堂练习\n"
+            "1、画出函数 y=x^2-2x-3 的图像，并标出零点。\n"
+            "2、判断函数图象的开口方向。\n"
+            "A、向上\n"
+            "B、向下"
+        ).encode("utf-8")
+        draft = self.agent.analyze(
+            {
+                "subject": "auto",
+                "text": "打印整页",
+                "files": [{"name": "worksheet.txt", "data": base64.b64encode(content).decode("ascii")}],
+            }
+        )
+        self.assertEqual(draft["subject"], "document")
+        self.assertIn("开口方向", draft["fields"]["document_text"])
+
     def test_uploaded_file_with_chinese_name_keeps_extension(self) -> None:
         content = "课堂练习：请画出函数 y=x^2-2x-3 的图像。".encode("utf-8")
         draft = self.agent.analyze(
@@ -376,6 +418,98 @@ class AgentPipelineTests(unittest.TestCase):
         kwargs = generate.call_args.kwargs
         self.assertEqual(kwargs["model"], "deepseek/deepseek-flash")
         self.assertEqual(kwargs["effort"], "medium")
+
+    def test_photo_of_a_worksheet_is_transcribed_as_a_page(self) -> None:
+        """A photo plus “打印这页” is typesetting, not a redraw.
+
+        The page reader returns the printed body and a figure; both must reach
+        the document draft, and the user's instruction must never become the
+        body.
+        """
+        page = VisionResult(
+            True,
+            True,
+            data={
+                "title": "斜面练习",
+                "body": "如图，物体沿斜面匀速上滑。\n[[图]]\nA、30 N\nB、40 N",
+                "has_figure": True,
+                "figure_kind": "scene",
+                "figure": {
+                    "title": "slope",
+                    "title_zh": "斜面",
+                    "blocks": [
+                        {
+                            "id": "b1",
+                            "primitives": [{"type": "line", "points": [[10, 80], [90, 80]]}],
+                        }
+                    ],
+                },
+                "caption": "图1 斜面",
+                "notes": [],
+                "questions": [],
+                "confidence": 0.9,
+            },
+            confidence=0.9,
+            provider="test",
+        )
+        with patch("touchlearn.agent.agent.interpret_page", return_value=page) as reader:
+            draft = self.agent.analyze(
+                {
+                    "subject": "auto",
+                    "text": "打印这页试卷",
+                    "files": [
+                        {"name": "page.png", "data": base64.b64encode(b"not-a-real-png").decode("ascii")}
+                    ],
+                }
+            )
+        reader.assert_called_once()
+        self.assertEqual(draft["subject"], "document")
+        fields = draft["fields"]
+        self.assertIn("沿斜面匀速上滑", fields["document_text"])
+        self.assertNotIn("打印这页试卷", fields["document_text"])
+        figure_blocks = [
+            block for block in fields["document"]["blocks"] if block["type"] == "figure"
+        ]
+        self.assertEqual(len(figure_blocks), 1)
+        self.assertIn("scene", figure_blocks[0])
+
+    def test_malformed_page_figure_does_not_drop_the_text(self) -> None:
+        page = VisionResult(
+            True,
+            True,
+            data={
+                "title": "斜面练习",
+                "body": "如图，物体沿斜面匀速上滑。\n[[图]]",
+                "has_figure": True,
+                "figure_kind": "scene",
+                "figure": {"title": "broken", "blocks": []},
+                "caption": "",
+                "notes": [],
+                "questions": [],
+                "confidence": 0.8,
+            },
+            confidence=0.8,
+            provider="test",
+        )
+        with patch("touchlearn.agent.agent.interpret_page", return_value=page):
+            draft = self.agent.analyze(
+                {
+                    "subject": "auto",
+                    "text": "打印这页试卷",
+                    "files": [
+                        {"name": "page.png", "data": base64.b64encode(b"not-a-real-png").decode("ascii")}
+                    ],
+                }
+            )
+        self.assertEqual(draft["subject"], "document")
+        self.assertIn("沿斜面匀速上滑", draft["fields"]["document_text"])
+        self.assertFalse(
+            [block for block in draft["fields"]["document"]["blocks"] if block["type"] == "figure"]
+        )
+        self.assertTrue(
+            any("无法排版" in note for note in draft["notes"]),
+            draft["notes"],
+        )
 
     def test_plates_use_braille_only_for_chinese_text_and_maths(self) -> None:
         """Chinese prose and the GB/T 18028 maths line are the only braille.

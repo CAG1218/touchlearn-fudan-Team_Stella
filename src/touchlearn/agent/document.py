@@ -154,8 +154,45 @@ _SYMBOL_WORDS: dict[str, str] = {
     "○": "圆",
     "²": "的平方",
     "³": "的立方",
-    "′": "分",
-    "″": "秒",
+    # Greek letters appear in physics and maths but are not in the checked
+    # GB/T 18028 operator table.  Spelling the name keeps the formula readable
+    # instead of dropping the variable as an unknown symbol.
+    "α": "阿尔法",
+    "β": "贝塔",
+    "γ": "伽马",
+    "δ": "德尔塔",
+    "ε": "艾普西龙",
+    "ζ": "泽塔",
+    "η": "伊塔",
+    "θ": "西塔",
+    "ι": "约塔",
+    "κ": "卡帕",
+    "λ": "兰姆达",
+    "μ": "缪",
+    "µ": "缪",
+    "ν": "纽",
+    "ξ": "克西",
+    "ο": "奥密克戎",
+    "π": "派",
+    "ρ": "柔",
+    "σ": "西格玛",
+    "τ": "陶",
+    "υ": "宇普西龙",
+    "φ": "斐",
+    "χ": "希",
+    "ψ": "普西",
+    "ω": "欧米伽",
+    "Γ": "伽马",
+    "Δ": "德尔塔",
+    "Θ": "西塔",
+    "Λ": "兰姆达",
+    "Ξ": "克西",
+    "Π": "派",
+    "Σ": "西格玛",
+    "Υ": "宇普西龙",
+    "Φ": "斐",
+    "Ψ": "普西",
+    "Ω": "欧米伽",
     "•": "·",
     "●": "·",
     "▪": "·",
@@ -241,6 +278,14 @@ _POWER_RE = re.compile(r"\^([23]|[0-9]+|[A-Za-z]+)")
 _ABS_RE = re.compile(r"\|([^|\n]{1,24})\|")
 _LATIN_RUN_RE = re.compile(r"[A-Za-z]+")
 _STANDALONE_DOT_RE = re.compile(r"(?<!\d)\.(?!\d)")
+# An option label or a question number uses a dot as its separator.  The
+# generic full-stop rule must not turn "A. -3" into "A。-3" or "1.题目" into
+# "1。题目", so the label dot is rewritten before the punctuation pass.
+_OPTION_LABEL_DOT_RE = re.compile(r"(?m)^[ \t]*([A-D])[.．](?![A-Za-z])[ \t]*")
+_QUESTION_NUMBER_DOT_RE = re.compile(r"(?m)^[ \t]*(\d{1,3})[.．](?!\d)[ \t]*")
+# Zero-width and soft-hyphen characters come from PDF/DOCX copy-paste.  They
+# carry no reading and must disappear without being reported as unsupported.
+_INVISIBLE_CHARS = frozenset("\u200b\u200c\u200d\u2060\ufeff\u00ad")
 
 
 def _count(counter: dict[str, int], key: str) -> None:
@@ -277,7 +322,11 @@ def sanitize_text(text: str) -> tuple[str, dict[str, int], dict[str, int]]:
     value = "".join(
         character
         for character in value
-        if character in {"\n", " "} or not (ord(character) < 32 or 0x7F <= ord(character) < 0xA0)
+        if character in {"\n", " "}
+        or (
+            character not in _INVISIBLE_CHARS
+            and not (ord(character) < 32 or 0x7F <= ord(character) < 0xA0)
+        )
     )
     # Full-width digits and letters first, so "６０" becomes "60".  Full-width
     # punctuation is a real braille cell and is left alone; folding it to ASCII
@@ -303,6 +352,10 @@ def sanitize_text(text: str) -> tuple[str, dict[str, int], dict[str, int]]:
             substitutions[mark] = substitutions.get(mark, 0) + value.count(mark)
             value = value.replace(mark, replacement)
 
+    # Preserve the option/question separator before the full-stop pass.
+    substitute(_OPTION_LABEL_DOT_RE, r"\1、", "选项编号点")
+    substitute(_QUESTION_NUMBER_DOT_RE, r"\1、", "题号点")
+
     substitute(_THOUSANDS_RE, "", "千分位逗号")
     substitute(_PERCENT_RE, _percent_word, "%")
     substitute(_CELSIUS_RE, r"\1摄氏度", "℃")
@@ -313,6 +366,19 @@ def sanitize_text(text: str) -> tuple[str, dict[str, int], dict[str, int]]:
     # A full stop at the end of a sentence is a Chinese period.  A dot between
     # two digits is a decimal point and stays part of the maths run.
     substitute(_STANDALONE_DOT_RE, "。", ".")
+
+    # Prime marks read differently by context: after a number they are minutes
+    # and seconds, after a letter they mark a differentiated variable, so
+    # "30′" is 三十分 and "P′" is P 撇.  A bare ASCII apostrophe after a letter
+    # follows the same rule, e.g. "P'".
+    substitute(re.compile(r"(?<=[0-9])\s*′"), "分", "′")
+    substitute(re.compile(r"(?<=[0-9])\s*″"), "秒", "″")
+    substitute(re.compile(r"(?<=[A-Za-z])''"), "两撇", "''")
+    substitute(re.compile(r"(?<=[A-Za-z])'"), "撇", "'")
+    substitute(re.compile(r"(?<=[A-Za-z])′"), "撇", "′")
+    substitute(re.compile(r"(?<=[A-Za-z])″"), "两撇", "″")
+    substitute(re.compile(r"′"), "撇", "′")
+    substitute(re.compile(r"″"), "两撇", "″")
 
     for symbol, word in _SYMBOL_WORDS.items():
         if symbol in value:
@@ -690,11 +756,33 @@ def normalize_document(
     raw_blocks: list[Any] = []
 
     if isinstance(raw, str):
-        if sanitize:
-            clean, substitutions, dropped = sanitize_text(raw)
-        else:
-            clean = raw
-        raw_blocks = [{"type": "paragraph", "text": clean}] if clean.strip() else []
+        # Split the raw text before sanitising.  Option labels and question
+        # numbers are detected on the source punctuation ("A." / "1."); if the
+        # text were sanitised first, the full-stop pass would rewrite those
+        # separators and every option would fuse into one block.
+        plain_blocks = _blocks_from_plain(raw)
+        blocks = []
+        for item in plain_blocks:
+            block_type = str(item.get("type") or "paragraph")
+            if block_type == "figure":
+                blocks.append(item)
+                continue
+            text = str(item.get("text") or "")
+            if sanitize:
+                text, sub_i, drop_i = sanitize_text(text)
+                for key, count in sub_i.items():
+                    substitutions[key] = substitutions.get(key, 0) + count
+                for key, count in drop_i.items():
+                    dropped[key] = dropped.get(key, 0) + count
+            if block_type == "blank":
+                blocks.append({"type": "blank", "text": ""})
+                continue
+            text = re.sub(r"\s+", " ", text).strip()
+            if text:
+                blocks.append({"type": block_type, "text": text})
+        blocks = _inject_figures(blocks, figures, warnings)
+        title = _clean_title(fallback_title)
+        subtitle = ""
     elif isinstance(raw, dict):
         title_raw = str(raw.get("title") or "")
         subtitle_raw = str(raw.get("subtitle") or "")
@@ -705,13 +793,10 @@ def normalize_document(
         else:
             body = str(raw.get("text") or "")
             if body.strip():
-                # Only split a bare text body when it positions figures;
-                # otherwise a model-supplied paragraph stays one block.
-                raw_blocks = (
-                    _blocks_from_plain(body)
-                    if _FIGURE_MARKER_RE.search(body)
-                    else [{"type": "paragraph", "text": body}]
-                )
+                # A bare text body is split with the same structural rules as a
+                # plain string, so a page transcribed by the vision model keeps
+                # its question and option boundaries.
+                raw_blocks = _blocks_from_plain(body)
             else:
                 raw_blocks = []
     elif isinstance(raw, list):
@@ -719,15 +804,7 @@ def normalize_document(
     else:
         raise DocumentError("文档内容必须是 JSON 对象、文本或段落数组。")
 
-    if isinstance(raw, str):
-        # A plain string is split into paragraphs after sanitising; blank lines
-        # in the source are kept as one blank block.  Figure markers are bound
-        # to the provided figures in order.
-        blocks = _blocks_from_plain(raw_blocks[0]["text"] if raw_blocks else "")
-        blocks = _inject_figures(blocks, figures, warnings)
-        title = _clean_title(fallback_title)
-        subtitle = ""
-    else:
+    if not isinstance(raw, str):
         blocks = []
         question_counter = 0
         option_index = 0

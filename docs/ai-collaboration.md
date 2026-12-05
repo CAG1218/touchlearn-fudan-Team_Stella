@@ -40,3 +40,15 @@
 | 5 | 补测试、文档与版本号 | `tests/test_document.py`、`tests/test_agent_scene.py`、`tests/test_agent_server.py`、`docs/document_spec.md`、`docs/roadmap.md`、`docs/architecture.md`、`README.md`、`pyproject.toml`、`deploy/*` | 全量 `python -m unittest discover -t . -s tests` |
 
 说明：本会话未修改 `.env.example`（无新增环境变量）；修复与功能记录见 `docs/fix-reports/2026-11-29-document-figure-plate.md`。
+
+## 五、天禧 AI 会话记录（2026-12-05，v0.6.1）
+
+| # | 任务 | 涉及文件 | 验证方式 |
+|---|---|---|---|
+| 1 | 全格式正文与内嵌图片提取 | `src/touchlearn/agent/documents.py` | DOCX/PPTX/XLSX/带矢量图 PDF 单测均保留正文与 `[[图]]` |
+| 2 | 分类上下文与排版正文分离，页面覆盖路由 | `src/touchlearn/agent/agent.py` | 上传文档打印正文而非提示词；整页练习走文档引擎 |
+| 3 | 视觉模型图形先校验、失败降级 | `src/touchlearn/agent/agent.py` | 畸形图形保留文字并给出「无法排版」提示 |
+| 4 | 扩展上传白名单与前端提示 | `src/touchlearn/agent/agent.py`、`static/index.html`、`static/app.js`、`src/touchlearn/agent/router.py` | 接受列表覆盖 PDF/DOCX/PPTX/XLSX/ODT/TXT/MD/CSV/HTML/RTF/PNG/JPG/TIFF/STL/OBJ |
+| 5 | 补测试与文档 | `tests/test_document.py`、`tests/test_agent_documents.py`、`tests/test_agent_pipeline.py`、`README.md`、`docs/architecture.md`、`docs/document_spec.md` | `69 passed, 7 subtests`（文档相关）；`147 passed, 15 subtests`（路由/服务相关） |
+
+说明：本会话未新增环境变量，未改版本号、未提交、未部署；现象、根因与修改记录见 `docs/fix-reports/2026-12-05-universal-document-extraction.md`。

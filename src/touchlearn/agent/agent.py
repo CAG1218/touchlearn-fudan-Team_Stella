@@ -3829,6 +3829,10 @@ class TouchLearnAgent:
                 "document_text": document_plain_text(spec),
                 "document_stats": result.stats(),
                 "document_pages": [page.to_dict() for page in result.pages],
+                # The editable figure list.  Without this the frontend shows an
+                # empty JSON box, then sends ``figures: []`` on preview/build and
+                # silently drops every diagram the page reader found.
+                "figures": _document_figures(payload),
                 "document_figures": _document_figure_summary(result),
                 "document_cleaning": cleaning,
                 "document_warnings": warnings,

@@ -533,6 +533,23 @@ class AgentPipelineTests(unittest.TestCase):
         ]
         self.assertEqual(len(figure_blocks), 1)
         self.assertEqual(fields["routing"]["subject"], "document")
+        # The editable figure list must round-trip: the frontend renders this
+        # JSON and sends it back on preview/build.  An empty list dropped the
+        # page's diagram and produced three text-only pages.
+        self.assertEqual(len(fields["figures"]), 1)
+        figure = fields["figures"][0]
+        self.assertEqual(figure["text"], "图1 双棱镜光路")
+        self.assertIn("scene", figure)
+        preview = self.agent.preview_document(
+            {
+                "document_text": fields["document_text"],
+                "title": fields.get("title") or "",
+                "subtitle": fields.get("subtitle") or "",
+                "paper": fields.get("paper") or "",
+                "figures": fields["figures"],
+            }
+        )
+        self.assertEqual(int(preview["stats"].get("figures") or 0), 1)
 
     def test_only_figure_instruction_skips_page_transcription(self) -> None:
         """The "只打印图形" choice must not transcribe the page text.

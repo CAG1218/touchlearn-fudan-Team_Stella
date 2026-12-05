@@ -1807,8 +1807,26 @@
     ))).join("");
   }
 
+  function figuresFromDocument(fields) {
+    // Drafts created before the editable list existed only carry the confirmed
+    // figure blocks inside the document spec.  Rebuild the editable list from
+    // them so an untouched card cannot send an empty list and drop its figures.
+    const blocks = fields && fields.document && Array.isArray(fields.document.blocks)
+      ? fields.document.blocks
+      : [];
+    return blocks
+      .filter((block) => block && block.type === "figure" && block.scene && typeof block.scene === "object")
+      .map((block) => {
+        const item = { scene: block.scene };
+        if (block.text) item.text = block.text;
+        if (Number.isFinite(Number(block.height_mm))) item.height_mm = Number(block.height_mm);
+        return item;
+      });
+  }
+
   function documentFigureJson(fields) {
-    const figures = fields && Array.isArray(fields.figures) ? fields.figures : [];
+    const direct = fields && Array.isArray(fields.figures) ? fields.figures : [];
+    const figures = direct.length ? direct : figuresFromDocument(fields);
     return figures.length ? JSON.stringify(figures, null, 2) : "";
   }
 

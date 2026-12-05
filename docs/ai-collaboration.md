@@ -65,3 +65,13 @@
 | 6 | 补测试与修复报告 | `tests/test_agent_pipeline.py`、`docs/fix-reports/2026-12-05-confirm-choices-and-default-page.md` | `26 passed, 5 subtests`；相关模块 `50 passed`；`node --check` 通过 |
 
 说明：本会话未新增环境变量，未改版本号、未提交、未部署；前端交互未做真实浏览器点击回归，脚本语法与后端路由/文档/API 测试已通过。
+
+## 七、天禧 AI 会话记录（2026-12-06，v0.6.1）
+
+| # | 任务 | 涉及文件 | 验证方式 |
+|---|---|---|---|
+| 1 | 草稿返回可编辑的 `figures` 列表，不再只给 `document_figures` 摘要 | `src/touchlearn/agent/agent.py` | 单图整页转写测试断言 `fields.figures` 有 1 条且含 `scene` |
+| 2 | 旧草稿从 `document.blocks` 的图形块回填，避免空列表覆盖 | `src/touchlearn/agent/static/app.js` | `node --check` 通过；预览入参带图后排版统计为 1 张 |
+| 3 | 补回归测试与修复报告 | `tests/test_agent_pipeline.py`、`docs/fix-reports/2026-12-06-figures-dropped-by-empty-list.md` | `2 passed`（定向）；`34 passed, 5 skipped`（文档/服务） |
+
+说明：本会话未新增环境变量，未改版本号；修复后重新打包、提交并部署 0.6.1。

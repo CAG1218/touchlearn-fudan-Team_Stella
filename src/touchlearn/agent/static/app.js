@@ -1469,7 +1469,7 @@
     return "这类请求目前不能可靠地转成可触摸的 STL。我不会为了出图而编造结构。";
   }
 
-  async function runTurn(request, { userText = "", files = [], echoUser = true } = {}) {
+  async function runTurn(request, { userText = "", files = [], echoUser = true, autoBuild = false } = {}) {
     if (state.sending) {
       toast("上一条还在处理，请稍等。", true);
       return;
@@ -1528,7 +1528,11 @@
         state.history = [...state.history, said].slice(-8);
       }
       agentText(body, draftIntro(draft));
-      renderDraftCard(body, draft, { request, files });
+      const card = renderDraftCard(body, draft, { request, files });
+      if (autoBuild) {
+        if (draft.ready) buildDraft(card, draft, { request, files }, { auto: true });
+        else toast("已按你的选择重新理解；草稿还缺信息，请补全后再生成。", true);
+      }
       scrollToEnd();
     } catch (error) {
       wait.remove();
@@ -2102,13 +2106,130 @@
     `;
   }
 
-  function renderQuestions(draft) {
+  function questionChoices(text, draft, context) {
+    const q = String(text || "");
+    const hasFiles = Boolean(context && Array.isArray(context.files) && context.files.length);
+    const choices = [];
+    const add = (label, action, extra = {}) => choices.push({ label, action, ...extra });
+    const hasText = /文字|题干|正文|题号|选项|教材|试卷|段落/.test(q);
+    const hasFigure = /图形|图块|光路|装置|示意图|电路|几何|图注/.test(q);
+    if (/还是|或者/.test(q) && hasText && hasFigure) {
+      const alreadyHasText = Boolean(
+        draft && (draft.subject === "document" || (draft.fields && draft.fields.body))
+      );
+      if (alreadyHasText || !hasFiles) {
+        add("题干文字和图形都保留（推荐）", "confirm");
+      } else {
+        add("题干文字和图形都保留（推荐）", "reanalyze", {
+          instruction: "请把图片里的题干文字和图形都排版成盲文，不要只打印图形。",
+        });
+      }
+      if (hasFiles) {
+        add("只打印图形", "reanalyze", {
+          instruction: "只保留图形和图中标注，不要排版题干文字。",
+        });
+      } else {
+        add("只打印图形", "confirm");
+      }
+      return choices;
+    }
+    if (/哪些.*保留|必须保留|保留哪些/.test(q)) {
+      add("全部保留（推荐）", "confirm");
+      if (hasFiles) {
+        add("只保留主体结构", "reanalyze", {
+          instruction: "只保留图中的主体结构和关键标注，不要文字。",
+        });
+      }
+      return choices;
+    }
+    if (/顺序|标签|连接|方向/.test(q)) {
+      add("顺序、标签和连接都正确（推荐）", "confirm");
+      if (hasFiles) {
+        add("按从左到右重排", "reanalyze", {
+          instruction: "请按从左到右、从上到下的阅读顺序重新排列图块，并保留原有标签。",
+        });
+      }
+      return choices;
+    }
+    if (/纸张|A[345]|尺寸|板材/.test(q)) {
+      add("自动选纸（推荐）", "confirm");
+      add("A4", "patch", { patch: { fields: { paper: "A4" } } });
+      add("A3", "patch", { patch: { fields: { paper: "A3" } } });
+      return choices;
+    }
+    if (/输出形态|三维立体|浮雕/.test(q)) {
+      add("浮雕触觉板（推荐）", "patch", { patch: { output_mode: "tactile_plate" } });
+      add("三维立体模型", "patch", { patch: { output_mode: "volumetric_model" } });
+      return choices;
+    }
+    if (/标题|盲文名称/.test(q)) {
+      add("使用当前标题和名称（推荐）", "confirm");
+      return choices;
+    }
+    if (/正文|题号|选项/.test(q)) {
+      add("正文、题号和选项无误（推荐）", "confirm");
+      if (hasFiles) {
+        add("重新识读这一页", "reanalyze", {
+          instruction: "请重新逐字识别这一页的题干、题号和选项，不要遗漏或改写。",
+        });
+      }
+      return choices;
+    }
+    add("按当前草稿继续（推荐）", "confirm");
+    if (hasFiles) {
+      add("重新识读文字和图形", "reanalyze", {
+        instruction: "请重新逐字识别上传图片里的文字和图形，不要遗漏。",
+      });
+    }
+    return choices;
+  }
+
+  function collectQuestionChoices(card) {
+    const plan = { fields: {}, output_mode: "", instructions: [] };
+    $$("[data-question]", card).forEach((group) => {
+      const checked = group.querySelector('input[type="radio"]:checked');
+      if (!checked) return;
+      const action = checked.dataset.action || "confirm";
+      if (action === "patch") {
+        try {
+          const patch = JSON.parse(checked.dataset.patch || "{}");
+          if (patch.fields && typeof patch.fields === "object") Object.assign(plan.fields, patch.fields);
+          if (patch.output_mode) plan.output_mode = String(patch.output_mode);
+        } catch (_) {
+          /* an invalid patch is ignored; the user can still build */
+        }
+      } else if (action === "reanalyze" && checked.dataset.instruction) {
+        plan.instructions.push(checked.dataset.instruction);
+      }
+    });
+    plan.instruction = plan.instructions.join("；");
+    return plan;
+  }
+
+  function renderQuestions(draft, context) {
     const questions = Array.isArray(draft.questions) ? draft.questions : [];
     if (!questions.length) return "";
     return `
-      <div class="callout warn">
-        <strong>需要你确认</strong>
-        <ul data-question-list>${questions.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
+      <div class="callout warn question-panel">
+        <div class="question-head">
+          <strong>需要你确认</strong>
+          <span>直接选一项，再按下方绿色按钮应用</span>
+        </div>
+        ${questions.map((item, qi) => {
+          const options = questionChoices(item, draft, context);
+          return `
+            <fieldset class="question-item" data-question="${qi}">
+              <legend>${escapeHtml(item)}</legend>
+              <div class="question-options">
+                ${options.map((opt, oi) => `
+                  <label class="question-choice">
+                    <input type="radio" name="draft-${escapeHtml(draft.id)}-q${qi}" value="${oi}" ${oi === 0 ? "checked" : ""} data-action="${escapeHtml(opt.action)}"${opt.instruction ? ` data-instruction="${escapeHtml(opt.instruction)}"` : ""}${opt.patch ? ` data-patch="${escapeHtml(JSON.stringify(opt.patch))}"` : ""}>
+                    <span>${escapeHtml(opt.label)}</span>
+                  </label>`).join("")}
+              </div>
+            </fieldset>`;
+        }).join("")}
+        <p class="question-foot">不改选项也能直接生成；选择“重新识读”会先按你的选择重新理解，再自动生成。</p>
       </div>
     `;
   }
@@ -2126,6 +2247,8 @@
 
   function renderDraftCard(body, draft, context) {
     const percent = Math.round((draft.confidence || 0) * 100);
+    const hasQuestions = Array.isArray(draft.questions) && draft.questions.length > 0;
+    const buildLabel = hasQuestions ? "确认应用并生成" : "确认并生成触觉产物";
     const summary = draft.fields && draft.fields.summary;
     const extraPills = draft.subject === "scene" && summary
       ? `<span class="pill">${Number(summary.block_count || 0)} 个图块</span><span class="pill">${Number(summary.primitive_count || 0)} 个图元</span>`
@@ -2177,10 +2300,10 @@
       <div class="draft-summary">${subjectPill}${modePill}${readyPill}${filePill}${extraPills}${llmPill}${generationPill}</div>
       ${routeLine}
       ${renderDraftFields(draft)}
-      ${renderQuestions(draft)}
+      ${renderQuestions(draft, context)}
       ${renderNotes(draft)}
       <div class="draft-actions">
-        <button class="btn primary" type="button" data-build>${icon("spark")}<span>确认并生成触觉产物</span></button>
+        <button class="btn primary" type="button" data-build data-label="${buildLabel}">${icon("spark")}<span>${buildLabel}</span></button>
         <button class="btn" type="button" data-reanalyze>${icon("refresh")}重新理解</button>
         <button class="btn ghost" type="button" data-download-draft>${icon("download")}原始草稿 JSON</button>
       </div>
@@ -2190,10 +2313,12 @@
     bindDraftCard(card, draft, context);
     updateBuildState(draft, card);
     scrollToEnd();
+    return card;
   }
 
   function bindDraftCard(card, draft, context) {
-    card.querySelector("[data-build]").addEventListener("click", () => buildDraft(card, draft));
+    card.__draftContext = context;
+    card.querySelector("[data-build]").addEventListener("click", () => buildDraft(card, draft, context));
     card.querySelector("[data-reanalyze]").addEventListener("click", () => {
       runTurn(context.request, { userText: "重新理解这份需求", files: context.files, echoUser: true });
     });
@@ -2922,6 +3047,19 @@
         }
       }
     }
+    const selectedChoice = card.querySelector('[data-question] input[type="radio"]:checked');
+    const context = card.__draftContext;
+    const canReanalyze = Boolean(
+      selectedChoice
+      && selectedChoice.dataset.action === "reanalyze"
+      && context
+      && Array.isArray(context.files)
+      && context.files.length
+    );
+    if (canReanalyze) {
+      ok = true;
+      reason = "将按所选方案重新识读，并自动生成。";
+    }
     button.disabled = !ok;
     if (hint) hint.textContent = reason;
   }
@@ -3121,9 +3259,17 @@
     return { fields, output_mode: outputMode };
   }
 
-  async function buildDraft(card, draft) {
+  async function buildDraft(card, draft, context = null, options = {}) {
     const button = card.querySelector("[data-build]");
     if (!button || button.disabled || button.dataset.busy === "1") return;
+    const choicePlan = collectQuestionChoices(card);
+    if (!options.auto && choicePlan.instruction && context && context.request && Array.isArray(context.files) && context.files.length) {
+      runTurn(
+        { ...context.request, text: choicePlan.instruction },
+        { userText: choicePlan.instruction, files: context.files, echoUser: true, autoBuild: true },
+      );
+      return;
+    }
     let overrides;
     try {
       overrides = collectOverrides(draft, card);
@@ -3131,6 +3277,8 @@
       toast(error.message, true);
       return;
     }
+    overrides.fields = { ...(overrides.fields || {}), ...(choicePlan.fields || {}) };
+    if (choicePlan.output_mode) overrides.output_mode = choicePlan.output_mode;
     button.dataset.busy = "1";
     button.disabled = true;
     const label = button.querySelector("span");
@@ -3151,7 +3299,7 @@
       }
     } finally {
       button.dataset.busy = "";
-      if (label) label.textContent = "确认并生成触觉产物";
+      if (label) label.textContent = button.dataset.label || "确认并生成触觉产物";
       updateBuildState(draft, card);
     }
   }

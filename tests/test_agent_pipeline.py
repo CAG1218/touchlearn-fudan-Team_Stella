@@ -551,6 +551,42 @@ class AgentPipelineTests(unittest.TestCase):
         )
         self.assertEqual(int(preview["stats"].get("figures") or 0), 1)
 
+    def test_custom_paper_keeps_figure_by_shrinking_it(self) -> None:
+        """A custom 150x160 sheet must not turn a full question into "no body".
+
+        Repro of the reported bug: the default 80 mm figure plus its caption is
+        about 95 mm tall, but this sheet leaves roughly 91 mm for the body, so
+        the whole draft used to fail instead of placing a slightly smaller
+        figure.
+        """
+        draft = self.agent.analyze(
+            {
+                "subject": "document",
+                "text": "一、题目\n[[图]]\n10、隐身技术中要用到一种负折射率材料。",
+                "paper": "自定义150×160",
+                "figures": [
+                    {"template": "circuit", "text": "负折射率直角三棱镜", "height_mm": 80}
+                ],
+            }
+        )
+        self.assertEqual(draft["subject"], "document")
+        fields = draft["fields"]
+        self.assertIsNotNone(fields.get("document"))
+        self.assertIn("隐身技术", fields.get("document_text", ""))
+        self.assertEqual(int(fields["document_stats"].get("figures") or 0), 1)
+        figures = [
+            line
+            for page in fields["document_pages"]
+            for line in page["lines"]
+            if line["kind"] == "figure"
+        ]
+        self.assertEqual(len(figures), 1)
+        self.assertLess(figures[0]["height_mm"], 80.0)
+        self.assertGreaterEqual(figures[0]["height_mm"], 40.0)
+        self.assertTrue(
+            any("已缩到" in note for note in draft["notes"]), draft["notes"]
+        )
+
     def test_only_figure_instruction_skips_page_transcription(self) -> None:
         """The "只打印图形" choice must not transcribe the page text.
 

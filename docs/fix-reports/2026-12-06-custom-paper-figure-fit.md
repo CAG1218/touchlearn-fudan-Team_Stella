@@ -56,7 +56,7 @@
 
 - [x] 复现：用真实 PDF 正文 + 80 mm 图形，`自定义150×160` 原先抛 `DocumentError`，B5 正常。
 - [x] 修复后：`自定义150×160`、`自定义150×160×2` 均排出 1 页，图形缩到 63.6 mm，并带排版提示。
-- [x] 回归：新增 `test_custom_sheet_shrinks_figure_to_fit`；更新 `test_tall_figure_is_clamped_and_fitted_to_small_paper`。
+- [x] 回归：新增 `test_custom_sheet_shrinks_figure_to_fit`、`test_custom_paper_keeps_figure_by_shrinking_it`；更新 `test_tall_figure_is_clamped_and_fitted_to_small_paper`。
 - [x] 文档/服务相关：`tests/test_document.py tests/test_agent_documents.py tests/test_paper.py tests/test_agent_pipeline.py` → `79 passed, 5 skipped, 7 subtests`。
 - [x] 前端：`node --check src/touchlearn/agent/static/app.js` 通过。
 - [x] 未改盲文点径、行距、方距；图形只缩放高度，不压缩图元线宽。

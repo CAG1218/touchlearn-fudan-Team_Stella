@@ -3732,6 +3732,7 @@ class TouchLearnAgent:
             paper, result, paper_notes = estimate_paper(spec, str(payload.get("paper") or ""))
         except DocumentError as error:
             fields["document"] = None
+            fields["document_error"] = str(error)
             return Draft(
                 id=draft_id,
                 subject="document",

@@ -1025,6 +1025,51 @@ def _line_height(line: TextLine) -> float:
     return LINE_PITCH_MM
 
 
+def _caption_height(line: TextLine) -> float:
+    """Height of the braille caption rows under one figure."""
+    rows = len(line.caption_lines) or (1 if line.caption else 0)
+    if not rows:
+        return 0.0
+    return FIGURE_CAPTION_GAP_MM + (rows - 1) * LINE_PITCH_MM + CELL_HEIGHT_MM
+
+
+def _fit_figures(
+    flow: Sequence[TextLine],
+    budget: float,
+    paper: str,
+    warnings: list[str],
+) -> list[TextLine]:
+    """Scale a figure down when it is taller than one sheet's body.
+
+    Braille dot size and line pitch are fixed, so a drawing that does not fit
+    the body height cannot be squeezed by the paginator.  Refusing the whole
+    document for a custom sheet is the wrong answer: shrink the drawing itself
+    to the largest height that still fits, and tell the reader why.  The
+    minimum height stays at ``FIGURE_MIN_HEIGHT_MM`` so the shape keeps its
+    topology; only if even that does not fit does pagination report a larger
+    sheet as the fix.
+    """
+    fitted: list[TextLine] = []
+    for line in flow:
+        if line.kind != "figure" or _line_height(line) <= budget + 1e-6:
+            fitted.append(line)
+            continue
+        room = budget - FIGURE_GAP_MM - FIGURE_AFTER_MM - _caption_height(line)
+        height = max(FIGURE_MIN_HEIGHT_MM, math.floor(room * 10.0 + 1e-9) / 10.0)
+        height = min(height, line.height_mm)
+        if height < line.height_mm - 1e-6:
+            label = line.caption or line.figure_id or "图形"
+            warnings.append(
+                f"{paper} 单页可用高度 {budget:.0f} mm，{label} 原高 "
+                f"{line.height_mm:.0f} mm，已缩到 {height:.0f} mm 排入；"
+                "需要保持原尺寸请改用 A5 或更大的纸张。"
+            )
+            fitted.append(replace(line, height_mm=height))
+        else:
+            fitted.append(line)
+    return fitted
+
+
 def _body_budget(capacity: int) -> float:
     """Millimetres available to a page that holds ``capacity`` text lines.
 
@@ -1429,7 +1474,10 @@ def typeset_document(spec: dict[str, Any], paper: str) -> TypesetResult:
     if has_figure:
         # A diagram is atomic: balancing a tail across pages would move a
         # figure away from the question it belongs to, so figures keep the
-        # natural break.
+        # natural break.  Fit it to the tighter of the first and later pages so
+        # the same plate size never depends on where the figure lands.
+        budget = min(_body_budget(first_capacity), _body_budget(other_capacity))
+        flow = _fit_figures(flow, budget, paper, warnings)
         pages = _paginate_mm(flow, first_capacity, other_capacity)
     else:
         pages = _paginate(flow, first_capacity, other_capacity)

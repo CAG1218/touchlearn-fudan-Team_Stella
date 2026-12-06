@@ -73,5 +73,8 @@
 | 1 | 草稿返回可编辑的 `figures` 列表，不再只给 `document_figures` 摘要 | `src/touchlearn/agent/agent.py` | 单图整页转写测试断言 `fields.figures` 有 1 条且含 `scene` |
 | 2 | 旧草稿从 `document.blocks` 的图形块回填，避免空列表覆盖 | `src/touchlearn/agent/static/app.js` | `node --check` 通过；预览入参带图后排版统计为 1 张 |
 | 3 | 补回归测试与修复报告 | `tests/test_agent_pipeline.py`、`docs/fix-reports/2026-12-06-figures-dropped-by-empty-list.md` | `2 passed`（定向）；`34 passed, 5 skipped`（文档/服务） |
+| 4 | 自定义纸张放不下图形时自动缩放图形高度，不再让整份文档失败 | `src/touchlearn/agent/document.py` | 真实 PDF 复现：`自定义150×160` 由失败变为 1 页，80 mm 图缩到 63.6 mm 并给出排版提示 |
+| 5 | 草稿记录 `document_error`，前端显示真实失败原因 | `src/touchlearn/agent/agent.py`、`static/app.js` | `node --check` 通过；无正文与放不下两种状态分开提示 |
+| 6 | 补回归测试与修复报告 | `tests/test_document.py`、`docs/fix-reports/2026-12-06-custom-paper-figure-fit.md` | `79 passed, 5 skipped, 7 subtests`（文档/纸张/服务/管线） |
 
 说明：本会话未新增环境变量，未改版本号；修复后重新打包、提交并部署 0.6.1。

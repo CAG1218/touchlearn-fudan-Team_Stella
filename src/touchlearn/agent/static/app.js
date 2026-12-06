@@ -1858,6 +1858,13 @@
     const warnings = Array.isArray(fields.document_warnings) ? fields.document_warnings : [];
     const text = typeof fields.document_text === "string" ? fields.document_text : "";
     if (!fields.document || !text) {
+      const failure = typeof fields.document_error === "string" ? fields.document_error.trim() : "";
+      if (failure) {
+        return `
+        <div class="callout bad"><strong>这次没能排出可靠版面。</strong> ${escapeHtml(failure)}</div>
+        <p class="hint-line">文字和图形已经读到，但当前纸张放不下。可以换更大的纸张（至少 A5），或删减正文后重试；盲文点径和行距是固定物理尺寸，不会为了塞下内容而缩小。</p>
+      `;
+      }
       return `
         <div class="callout bad"><strong>还没有可排版的正文。</strong> 请粘贴文字，或上传 PDF / Word / PPT / Excel / 图片；扫描件会由视觉模型逐页转写，未配置视觉模型时无法识别图片里的文字。</div>
         <p class="hint-line">盲文文档按行排版：每方是一个声母、韵母或声调符号。点径、行距和方距是固定物理尺寸，不会因为文字多就被压缩。</p>

@@ -359,7 +359,7 @@ class FigureDocumentTests(unittest.TestCase):
                     "stacked blank rows waste tactile rows",
                 )
 
-    def test_tall_figure_is_clamped_and_rejected_when_it_cannot_fit(self) -> None:
+    def test_tall_figure_is_clamped_and_fitted_to_small_paper(self) -> None:
         tall = normalize_document(
             "题目\n[[图]]",
             fallback_title="练",
@@ -367,9 +367,40 @@ class FigureDocumentTests(unittest.TestCase):
         )
         figure = next(block for block in tall["blocks"] if block["type"] == "figure")
         self.assertEqual(figure["height_mm"], 160.0)
-        with self.assertRaises(DocumentError):
-            typeset_document(tall, "A5")
+        # A sheet that cannot hold the requested drawing height shrinks the
+        # figure to the largest height that still fits and reports it, instead
+        # of refusing the whole document.
+        small = typeset_document(tall, "A5")
+        placed = next(
+            line for page in small.pages for line in page.lines if line.kind == "figure"
+        )
+        self.assertLess(placed.height_mm, 160.0)
+        self.assertGreaterEqual(placed.height_mm, 40.0)
+        self.assertTrue(
+            any("原高 160 mm" in warning and "已缩到" in warning for warning in small.warnings),
+            small.warnings,
+        )
         self.assertEqual(len(typeset_document(tall, "A4").pages), 1)
+
+    def test_custom_sheet_shrinks_figure_to_fit(self) -> None:
+        # Repro: a custom 150 x 160 plate could not hold the default 80 mm
+        # figure and turned the whole draft into “no typesettable body”.
+        spec = normalize_document(
+            "一、题目\n[[图]]",
+            fallback_title="练习",
+            figures=[{"template": CIRCUIT, "text": "电路", "height_mm": 80}],
+        )
+        paper, result, _ = estimate_paper(spec, "自定义150×160")
+        self.assertEqual(paper, "自定义150×160")
+        self.assertGreaterEqual(len(result.pages), 1)
+        figure = next(
+            line for page in result.pages for line in page.lines if line.kind == "figure"
+        )
+        self.assertLess(figure.height_mm, 80.0)
+        self.assertGreaterEqual(figure.height_mm, 40.0)
+        self.assertTrue(
+            any("已缩到" in warning for warning in result.warnings), result.warnings
+        )
 
     def test_long_caption_wraps_instead_of_truncating(self) -> None:
         # A normal Chinese caption is wider than 29 cells on A4; cutting it
